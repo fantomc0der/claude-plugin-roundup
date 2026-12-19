@@ -1,65 +1,274 @@
 name: Dependabot Auto-Merge
 
+# GitHub blocks `pull_request_target` on public repositories by default, and a
+# `pull_request` run started by Dependabot gets no repository secrets, so this
+# workflow cannot act on a Dependabot pull request from the pull request's own
+# event. It sweeps every open Dependabot pull request instead: after a CI run,
+# on a push to main, and once a day, which only ever run the default branch's
+# copy of this file, and on a manual dispatch, which takes write access.
+#
+# The event payload decides only whether the sweep runs. Every pull request is
+# read back from the API, and nothing from a pull request is checked out or
+# executed.
 on:
-  pull_request_target:
-    types: [opened, reopened, ready_for_review, synchronize]
+  workflow_run:
+    # The `name:` of ci.yml.
+    workflows: [CI]
+    types: [completed]
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "47 14 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report what the sweep would do without doing it
+        type: boolean
+        default: false
+
+# Sweeps are idempotent, so a queued one can stand in for any that arrive
+# while another is running. A dry run changes nothing, so it queues apart and
+# never takes the place of a sweep that would.
+concurrency:
+  group: dependabot-auto-merge${{ inputs.dry_run && '-dry-run' || '' }}
+  cancel-in-progress: false
+
+# Every call below uses PR_AUTOMATION_PAT. A merge or branch update made with
+# the workflow token would not start CI on the commit it creates.
+permissions: {}
 
 jobs:
-  auto-merge:
-    if: github.actor == 'dependabot[bot]'
+  sweep:
+    # CI finishes on every pull request and every push to main, but only a run
+    # Dependabot started can change what the sweep finds.
+    if: |
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-      checks: read
+    timeout-minutes: 10
     steps:
-      - name: Read Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@v3
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Enable auto-merge for patch and minor updates
-        if: |
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+      - name: Enable auto-merge and retry failed Dependabot pull requests
         env:
           GH_TOKEN: ${{ secrets.PR_AUTOMATION_PAT }}
-          PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.event.pull_request.head.sha }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: |
           set -euo pipefail
-          required=(
-            "check (ubuntu-latest)"
-            "check (windows-latest)"
-            "changelog and version gate"
-          )
-          deadline=$(( $(date +%s) + 3600 ))
-          while :; do
-            checks=$(gh api "repos/$REPO/commits/$SHA/check-runs" \
-              --jq '[.check_runs[] | {name, status, conclusion}]')
-            waiting=0
-            for name in "${required[@]}"; do
-              conclusion=$(jq -r --arg name "$name" \
-                '[.[] | select(.name == $name)] | last | .conclusion // ""' <<<"$checks")
-              status=$(jq -r --arg name "$name" \
-                '[.[] | select(.name == $name)] | last | .status // ""' <<<"$checks")
-              if [ "$conclusion" = "failure" ] || [ "$conclusion" = "cancelled" ] || [ "$conclusion" = "timed_out" ]; then
-                echo "::error::$name concluded $conclusion"
-                exit 1
-              fi
-              if [ "$status" != "completed" ] || [ "$conclusion" != "success" ]; then
-                waiting=1
-              fi
-            done
-            if [ "$waiting" -eq 0 ]; then
-              break
+
+          act() {
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "dry run: $*"
+            else
+              "$@"
             fi
-            if [ "$(date +%s)" -ge "$deadline" ]; then
-              echo "$checks"
-              echo "::error::Timed out waiting for CI on $SHA"
-              exit 1
+          }
+
+          note=""
+          if [ "$DRY_RUN" = "true" ]; then
+            note="Dry run, nothing changed: "
+          fi
+
+          # Prints "<passed|failed|running> <name>" for each required check
+          # that has reported on a commit, counting only the newest run of
+          # each. GitHub answers `isRequired` from the ruleset on main, so no
+          # check is named here and a renamed CI job needs no change.
+          required_checks() {
+            local pr=$1 sha=$2
+            gh api graphql -f owner="${REPO%/*}" -f name="${REPO#*/}" \
+              -F pr="$pr" -f oid="$sha" -f query='
+              query($owner: String!, $name: String!, $pr: Int!, $oid: GitObjectID!) {
+                repository(owner: $owner, name: $name) {
+                  object(oid: $oid) {
+                    ... on Commit {
+                      statusCheckRollup {
+                        contexts(first: 100) {
+                          nodes {
+                            __typename
+                            ... on CheckRun {
+                              name
+                              status
+                              conclusion
+                              startedAt
+                              isRequired(pullRequestNumber: $pr)
+                            }
+                            ... on StatusContext {
+                              context
+                              state
+                              createdAt
+                              isRequired(pullRequestNumber: $pr)
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }' --jq '
+              [.data.repository.object.statusCheckRollup.contexts.nodes[]?
+                | select(.isRequired)
+                | if .__typename == "CheckRun" then {
+                    name,
+                    at: (.startedAt // ""),
+                    state: (
+                      if .status != "COMPLETED" then "running"
+                      elif .conclusion | IN("SUCCESS", "NEUTRAL", "SKIPPED") then "passed"
+                      else "failed" end)
+                  } else {
+                    name: .context,
+                    at: (.createdAt // ""),
+                    state: (
+                      if .state == "SUCCESS" then "passed"
+                      elif .state | IN("PENDING", "EXPECTED") then "running"
+                      else "failed" end)
+                  } end]
+              | group_by(.name) | map(max_by(.at)) | .[] | "\(.state) \(.name)"'
+          }
+
+          sweep_pr() {
+            local pr=$1 info sha ours commits current foreign messages entries types
+            local checks failed behind
+
+            info=$(gh api "repos/$REPO/pulls/$pr")
+            sha=$(jq -r '.head.sha' <<<"$info")
+
+            ours=$(jq -r --arg repo "$REPO" '
+              .state == "open" and .draft == false and .base.ref == "main"
+              and .user.login == "dependabot[bot]" and .user.type == "Bot"
+              and .head.repo.full_name == $repo' <<<"$info")
+            if [ "$ours" != "true" ]; then
+              echo "#$pr: skipped, not an open Dependabot pull request from this repository."
+              return 0
             fi
-            sleep 20
+
+            # Two kinds of commit are expected: Dependabot's own, which GitHub
+            # signs, and the merges of main that GitHub creates when this sweep
+            # or the Update branch button brings the branch up to date. Anything
+            # pushed from a clone means the pull request is no longer only what
+            # Dependabot proposed, so it is left for a person.
+            commits=$(gh api --paginate "repos/$REPO/pulls/$pr/commits" --jq '.[] | {
+              sha,
+              parents: [.parents[].sha],
+              verified: .commit.verification.verified,
+              dependabot: (.author.login == "dependabot[bot]"),
+              update: ((.parents | length) == 2 and .committer.login == "web-flow"),
+              message: .commit.message
+            }' | jq -s .)
+            # The head read above must still be the tip: listed, and not the
+            # parent of anything pushed since.
+            current=$(jq --arg sha "$sha" '
+              any(.[]; .sha == $sha) and (any(.[]; .parents | index($sha)) | not)' <<<"$commits")
+            if [ "$current" != "true" ]; then
+              echo "#$pr: skipped, its head moved while it was being read."
+              return 0
+            fi
+            foreign=$(jq '[.[] | select(.verified != true or (.dependabot or .update | not))] | length' <<<"$commits")
+            if [ "$foreign" -ne 0 ]; then
+              echo "#$pr: left for a person, it carries commits that are neither Dependabot's nor a GitHub merge of main."
+              return 0
+            fi
+
+            # Dependabot lists each dependency it updates in the commit message,
+            # npm and Actions alike, as a `- dependency-name:` entry that carries
+            # an `update-type:`. Every one must be a patch or minor update, and
+            # an entry with no recorded type is not assumed to be safe.
+            messages=$(jq -r '.[] | select(.dependabot) | .message' <<<"$commits")
+            entries=$(grep -c '^- dependency-name:' <<<"$messages" || true)
+            types=$(sed -n 's/^[[:space:]]*update-type:[[:space:]]*//p' <<<"$messages")
+            if [ -z "$types" ] || [ "$(wc -l <<<"$types")" -ne "$entries" ] \
+              || grep -qvxE 'version-update:semver-(patch|minor)' <<<"$types"; then
+              echo "#$pr: left for a person, it is not only patch and minor updates."
+              return 0
+            fi
+
+            # Dependabot rebases a conflicting pull request while the branch is
+            # only its own commits. Once the branch carries a merge of main it
+            # leaves it alone, and nothing here can resolve a conflict.
+            if [ "$(jq -r '.mergeable == false' <<<"$info")" = "true" ]; then
+              if [ "$(jq 'any(.[]; .update)' <<<"$commits")" = "true" ]; then
+                echo "::error::#$pr conflicts with main and Dependabot no longer rebases it. Comment \`@dependabot recreate\` on it to have it rebuilt."
+                return 1
+              fi
+              echo "#$pr: conflicts with main, waiting for Dependabot to rebase it."
+              return 0
+            fi
+
+            # The ruleset on main decides when the merge happens: auto-merge
+            # waits for the checks it requires. It does not require the branch
+            # to be up to date, so a pull request whose checks pass merges
+            # without being touched again, and one whose checks have already
+            # passed merges in this call.
+            if [ "$(jq -r '.auto_merge != null' <<<"$info")" != "true" ]; then
+              if ! act gh pr merge "$pr" --repo "$REPO" --squash --auto --match-head-commit "$sha"; then
+                echo "::error::Could not enable auto-merge for #$pr."
+                return 1
+              fi
+              if [ "$(gh api "repos/$REPO/pulls/$pr" --jq '.merged')" = "true" ]; then
+                echo "::notice::Merged #$pr, its required checks had already passed."
+                return 0
+              fi
+              echo "::notice::${note}Enabled squash auto-merge for #$pr."
+            fi
+
+            # A failed required check is not looked at again by anything else:
+            # Dependabot revises a pull request only for a newer version or a
+            # conflict. Merging main into the branch runs CI again on a newer
+            # base, which retries a flaky job and picks up a fix that has
+            # landed since. It needs main to have moved, so a failure is
+            # retried once for each new commit on main and never in a loop.
+            # A pull request whose checks are passing or still running is left
+            # as it is: an update would cancel its CI run and start another,
+            # and Dependabot stops revising a branch that carries a merge.
+            checks=$(required_checks "$pr" "$sha")
+            failed=$(sed -n 's/^failed //p' <<<"$checks" | paste -sd, - | sed 's/,/, /g')
+            if [ -z "$failed" ]; then
+              if [ -z "$checks" ]; then
+                echo "#$pr: no required check has reported on ${sha:0:7} yet."
+              elif grep -q '^running ' <<<"$checks"; then
+                echo "#$pr: its required checks are still running."
+              else
+                echo "#$pr: its required checks have passed."
+              fi
+              return 0
+            fi
+
+            behind=$(gh api "repos/$REPO/compare/main...$sha" --jq '.behind_by')
+            if [ "$behind" -eq 0 ]; then
+              echo "::warning::#$pr: $failed failed on ${sha:0:7}, which already has all of main, so there is no newer base to retry on. Re-run the failed job, or fix or close the pull request."
+              return 0
+            fi
+            if act gh api -X PUT "repos/$REPO/pulls/$pr/update-branch" \
+              -f expected_head_sha="$sha" --silent; then
+              echo "::notice::${note}Updated #$pr, which was $behind commit(s) behind main, to run CI again after $failed failed."
+            else
+              echo "::error::Could not update #$pr with main after $failed failed. If it conflicts, Dependabot rebases a pull request it still owns, and \`@dependabot recreate\` rebuilds one it does not."
+              return 1
+            fi
+          }
+
+          prs=$(gh pr list --repo "$REPO" --app dependabot --state open --base main \
+            --limit 100 --json number --jq '.[].number')
+          if [ -z "$prs" ]; then
+            echo "No open Dependabot pull requests."
+            exit 0
+          fi
+
+          failed=0
+          for pr in $prs; do
+            # A pull request that cannot be read or changed must not stop the
+            # sweep of the others. Bash ignores errexit inside `if` and `||`,
+            # so the subshell runs as a plain command with errexit back on.
+            set +e
+            (
+              set -e
+              sweep_pr "$pr"
+            )
+            status=$?
+            set -e
+            if [ "$status" -ne 0 ]; then
+              echo "::error::The sweep of #$pr failed, the other pull requests were still swept."
+              failed=1
+            fi
           done
-          gh pr merge "$PR" --repo "$REPO" --squash --auto
+
+          exit "$failed"
