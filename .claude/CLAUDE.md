@@ -17,6 +17,7 @@ roundup is a Claude Code plugin. It bundles a skill (`skills/roundup/`), a zero-
 - Mod tests: `npm run test:mod` (`claude plugin test .`).
 - Type check: `npm run typecheck` (`tsc -p .`) against `types/vendor/claude-code.d.ts`, a copy of the engine's own declaration file. Refresh it after a Claude Code bump by copying `.claude-plugin/types/claude-code/index.d.ts`, which the engine writes beside the mod on an interactive `claude --plugin-dir .` load (that folder is gitignored), and bump `CLAUDE_CODE_VERSION` in `ci.yml` to match its first line.
 - Real herdr end-to-end checks are manual: spawn a teammate with `-- --plugin-dir <this checkout>` so the mod loads in it. Never run them in CI.
+- GitHub blocks `pull_request_target` on public repositories by default, and a blocked workflow fails at startup without notifying anyone; a `pull_request` run that Dependabot starts gets no secrets. `Dependabot Auto-Merge` (`dependabot-auto-merge.yml`) therefore sweeps the open Dependabot pull requests from `workflow_run`, `push`, and `schedule` events, which only run the copy of the workflow on `main`. Do not move it back to a pull request trigger, and test a change to it with a `dry_run` dispatch from the branch: `gh workflow run dependabot-auto-merge.yml --ref <branch> -f dry_run=true`.
 
 ## Conventions
 
