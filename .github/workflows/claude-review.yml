@@ -128,10 +128,16 @@ jobs:
 
             Tracking comment format:
             Open with a one-line verdict. List blocking findings first, then non-blocking ones, each linked to its inline comment. Do not restate the PR description. Keep notes on what you checked and found sound to one short paragraph.
+          # `--permission-mode default` makes the list below a limit: a headless
+          # run in that mode denies what would otherwise prompt, so the review
+          # reads the pull request and never runs its code. Newer versions of
+          # the action default to auto mode, where a safety review decides the
+          # commands no rule covers.
           claude_args: |
             --model claude-sonnet-5
             --fallback-model "claude-opus-5[1m]"
             --effort xhigh
+            --permission-mode default
             --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
             --disallowedTools "Edit,Write,NotebookEdit"
       # The action hides Claude's messages from the job log, so a review that
