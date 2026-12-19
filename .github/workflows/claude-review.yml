@@ -10,9 +10,15 @@ concurrency:
 
 jobs:
   review:
+    # A pull request from `release/vX.Y.Z` is the one `npm run release` opens:
+    # version fields and a changelog move, written by the script, checked by
+    # CI, and set to auto-merge. It lands the moment CI is green, which is when
+    # the review would start, so the review would be paid for on a pull request
+    # that has already merged.
     if: |
       github.event.pull_request.draft == false &&
       github.event.pull_request.user.login != 'dependabot[bot]' &&
+      !startsWith(github.event.pull_request.head.ref, 'release/v') &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     # Room for the CI wait below and then the review itself.
