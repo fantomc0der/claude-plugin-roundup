@@ -7,7 +7,7 @@
 - [ ] `npm run validate` passes
 - [ ] `npm test` passes
 - [ ] `npm run test:mod` passes (when `hooks/` changed)
-- [ ] `CHANGELOG.md` updated under Unreleased
+- [ ] Entry added to `changelog/unreleased.md` (when what ships changed)
 - [ ] Docs and `SPECIFICATION.md` match the behavior
 
 ## Tested on
