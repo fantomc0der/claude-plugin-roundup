@@ -10,6 +10,9 @@ name: Dependabot Auto-Merge
 # The event payload decides only whether the sweep runs. Every pull request is
 # read back from the API, and nothing from a pull request is checked out or
 # executed.
+#
+# A finished CI run is only the signal that Dependabot opened or pushed to a
+# pull request: the sweep reads no check results.
 on:
   workflow_run:
     # The `name:` of ci.yml.
@@ -48,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Enable auto-merge and retry failed Dependabot pull requests
+      - name: Enable auto-merge and update stale Dependabot pull requests
         env:
           GH_TOKEN: ${{ secrets.PR_AUTOMATION_PAT }}
           REPO: ${{ github.repository }}
@@ -69,65 +72,9 @@ jobs:
             note="Dry run, nothing changed: "
           fi
 
-          # Prints "<passed|failed|running> <name>" for each required check
-          # that has reported on a commit, counting only the newest run of
-          # each. GitHub answers `isRequired` from the ruleset on main, so no
-          # check is named here and a renamed CI job needs no change.
-          required_checks() {
-            local pr=$1 sha=$2
-            gh api graphql -f owner="${REPO%/*}" -f name="${REPO#*/}" \
-              -F pr="$pr" -f oid="$sha" -f query='
-              query($owner: String!, $name: String!, $pr: Int!, $oid: GitObjectID!) {
-                repository(owner: $owner, name: $name) {
-                  object(oid: $oid) {
-                    ... on Commit {
-                      statusCheckRollup {
-                        contexts(first: 100) {
-                          nodes {
-                            __typename
-                            ... on CheckRun {
-                              name
-                              status
-                              conclusion
-                              startedAt
-                              isRequired(pullRequestNumber: $pr)
-                            }
-                            ... on StatusContext {
-                              context
-                              state
-                              createdAt
-                              isRequired(pullRequestNumber: $pr)
-                            }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }' --jq '
-              [.data.repository.object.statusCheckRollup.contexts.nodes[]?
-                | select(.isRequired)
-                | if .__typename == "CheckRun" then {
-                    name,
-                    at: (.startedAt // ""),
-                    state: (
-                      if .status != "COMPLETED" then "running"
-                      elif .conclusion | IN("SUCCESS", "NEUTRAL", "SKIPPED") then "passed"
-                      else "failed" end)
-                  } else {
-                    name: .context,
-                    at: (.createdAt // ""),
-                    state: (
-                      if .state == "SUCCESS" then "passed"
-                      elif .state | IN("PENDING", "EXPECTED") then "running"
-                      else "failed" end)
-                  } end]
-              | group_by(.name) | map(max_by(.at)) | .[] | "\(.state) \(.name)"'
-          }
-
           sweep_pr() {
             local pr=$1 info sha ours commits current foreign messages entries types
-            local checks failed behind
+            local behind state
 
             info=$(gh api "repos/$REPO/pulls/$pr")
             sha=$(jq -r '.head.sha' <<<"$info")
@@ -182,8 +129,9 @@ jobs:
             fi
 
             # Dependabot rebases a conflicting pull request while the branch is
-            # only its own commits. Once the branch carries a merge of main it
-            # leaves it alone, and nothing here can resolve a conflict.
+            # only its own commits. Once the branch carries a merge of main,
+            # which the update below gives every branch that falls behind, it
+            # leaves the branch alone, and nothing here can resolve a conflict.
             if [ "$(jq -r '.mergeable == false' <<<"$info")" = "true" ]; then
               if [ "$(jq 'any(.[]; .update)' <<<"$commits")" = "true" ]; then
                 echo "::error::#$pr conflicts with main and Dependabot no longer rebases it. Comment \`@dependabot recreate\` on it to have it rebuilt."
@@ -193,55 +141,48 @@ jobs:
               return 0
             fi
 
+            # Read before the merge call below, which can move main itself.
+            behind=$(gh api "repos/$REPO/compare/main...$sha" --jq '.behind_by')
+
             # The ruleset on main decides when the merge happens: auto-merge
-            # waits for the checks it requires. It does not require the branch
-            # to be up to date, so a pull request whose checks pass merges
-            # without being touched again, and one whose checks have already
-            # passed merges in this call.
+            # waits for the required checks and an up-to-date branch. A pull
+            # request that already has both is not armed by `gh pr merge
+            # --auto`, it is merged on the spot, and a merged pull request
+            # needs nothing more.
             if [ "$(jq -r '.auto_merge != null' <<<"$info")" != "true" ]; then
               if ! act gh pr merge "$pr" --repo "$REPO" --squash --auto --match-head-commit "$sha"; then
                 echo "::error::Could not enable auto-merge for #$pr."
                 return 1
               fi
               if [ "$(gh api "repos/$REPO/pulls/$pr" --jq '.merged')" = "true" ]; then
-                echo "::notice::Merged #$pr, its required checks had already passed."
+                echo "::notice::Merged #$pr, which already met every requirement of main."
                 return 0
               fi
               echo "::notice::${note}Enabled squash auto-merge for #$pr."
             fi
 
-            # A failed required check is not looked at again by anything else:
-            # Dependabot revises a pull request only for a newer version or a
-            # conflict. Merging main into the branch runs CI again on a newer
-            # base, which retries a flaky job and picks up a fix that has
-            # landed since. It needs main to have moved, so a failure is
-            # retried once for each new commit on main and never in a loop.
-            # A pull request whose checks are passing or still running is left
-            # as it is: an update would cancel its CI run and start another,
-            # and Dependabot stops revising a branch that carries a merge.
-            checks=$(required_checks "$pr" "$sha")
-            failed=$(sed -n 's/^failed //p' <<<"$checks" | paste -sd, - | sed 's/,/, /g')
-            if [ -z "$failed" ]; then
-              if [ -z "$checks" ]; then
-                echo "#$pr: no required check has reported on ${sha:0:7} yet."
-              elif grep -q '^running ' <<<"$checks"; then
-                echo "#$pr: its required checks are still running."
-              else
-                echo "#$pr: its required checks have passed."
-              fi
-              return 0
-            fi
-
-            behind=$(gh api "repos/$REPO/compare/main...$sha" --jq '.behind_by')
+            # main requires branches to be up to date, so each merge leaves the
+            # other open pull requests unable to merge until main is merged
+            # into them, whatever the state of their checks. Dependabot only
+            # rebases on its weekly run or on a conflict, and does not reliably
+            # answer `@dependabot rebase`, so the branch is updated here,
+            # pinned to the head that was just checked. The update merges
+            # package-lock.json as text instead of regenerating it, and
+            # `npm ci` in CI fails on a lockfile that no longer matches
+            # package.json.
             if [ "$behind" -eq 0 ]; then
-              echo "::warning::#$pr: $failed failed on ${sha:0:7}, which already has all of main, so there is no newer base to retry on. Re-run the failed job, or fix or close the pull request."
+              echo "#$pr: up to date with main."
               return 0
             fi
             if act gh api -X PUT "repos/$REPO/pulls/$pr/update-branch" \
               -f expected_head_sha="$sha" --silent; then
-              echo "::notice::${note}Updated #$pr, which was $behind commit(s) behind main, to run CI again after $failed failed."
+              echo "::notice::${note}Updated #$pr, which was $behind commit(s) behind main."
+            elif state=$(gh api "repos/$REPO/pulls/$pr" --jq '.state') && [ "$state" != "open" ]; then
+              # Auto-merge can land between the read and the update, and a
+              # pull request that is no longer open needs nothing.
+              echo "#$pr: merged or closed while it was being swept."
             else
-              echo "::error::Could not update #$pr with main after $failed failed. If it conflicts, Dependabot rebases a pull request it still owns, and \`@dependabot recreate\` rebuilds one it does not."
+              echo "::error::Could not update #$pr with main. It may conflict; Dependabot rebases a conflicting pull request it still owns, and \`@dependabot recreate\` rebuilds one it does not."
               return 1
             fi
           }
