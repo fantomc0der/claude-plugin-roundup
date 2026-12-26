@@ -17,7 +17,8 @@ name: Dependency Maintenance
 # reaching the model. Three outcomes end red on purpose, because each means
 # something is waiting for a person: a maintenance pull request that is still
 # open two days after it was opened, alerts that Claude opened no pull request
-# for, and a maintenance pull request that changes more than dependency files.
+# for, and a maintenance pull request that changes more than dependency files
+# or carries the skip-changelog label.
 #
 # GitHub disables the scheduled workflows of a public repository after 60 days
 # without repository activity, and nothing here can prevent that: turn this one
@@ -172,7 +173,7 @@ jobs:
 
       - name: Resolve the open alerts with Claude
         if: steps.status.outputs.should_run == 'true'
-        uses: anthropics/claude-code-action@v1.0.265
+        uses: anthropics/claude-code-action@v1.0.298
         env:
           # Headless runs end when the main conversation stops, so work handed
           # to background subagents or commands is never reported back. See
@@ -216,7 +217,7 @@ jobs:
             6. Change only `package.json`, `package-lock.json`, and files under `.github/workflows/`. The required check `changelog and version gate` runs `node scripts/check-release.mjs --base origin/main`. It passes without a changelog entry as long as no shipped path changes (`src/`, `bin/`, `skills/`, `agents/`, `hooks/` outside tests, `.claude-plugin/plugin.json`, `types/index.d.ts`) and no `version` field changes in `package.json`, `package-lock.json`, or `.claude-plugin/plugin.json`. So do not add a changelog entry, and do not touch `changelog/`, `CHANGELOG.md`, or any version field. The last step of this workflow does not set a pull request that changes any other file to merge. An alert that cannot be resolved inside those files is left open and explained.
             7. Do not remove or skip tests, loosen a check, widen a workflow's permissions, or add a suppression to make an alert go away or a check pass. An alert that cannot be fixed safely is explained in the pull request body, not hidden.
             8. Run `npm run typecheck`, `npm test`, `npm run validate`, `npm run test:mod`, `npm run check:release`, and `node scripts/check-release.mjs --base origin/main`. If one fails because of a fix and cannot be made to pass inside the files named in step 6, take that fix out and list its alert as left open, with the failure.
-            9. Commit the complete change with a message that starts `chore:`, push it with exactly `git push origin ${{ env.BRANCH }}`, write the pull request body to `${{ env.BODY_FILE }}` (git ignores it, and it is never committed), and open one pull request against `main` with `gh pr create --repo ${{ github.repository }} --base main --head ${{ env.BRANCH }} --title "chore: resolve Dependabot alerts" --body-file ${{ env.BODY_FILE }}`. Open it ready for review, not as a draft.
+            9. Commit the complete change with a message that starts `chore:`, push it with exactly `git push origin ${{ env.BRANCH }}`, write the pull request body to `${{ env.BODY_FILE }}` (git ignores it, and it is never committed), and open one pull request against `main` with `gh pr create --repo ${{ github.repository }} --base main --head ${{ env.BRANCH }} --title "chore: resolve Dependabot alerts" --body-file ${{ env.BODY_FILE }}`. Open it ready for review, not as a draft, and put no label on it.
             10. The pull request body follows `.github/PULL_REQUEST_TEMPLATE.md`, ticking only the checks you ran. It lists every alert addressed with its number, package, severity and the change that resolves it, and every alert left open with the reason, including the number of the open pull request it is waiting on where there is one. Prose in it is never hard-wrapped: one paragraph or list item is one line.
 
       - name: Require the maintenance pull request and set it to merge
@@ -247,6 +248,10 @@ jobs:
           # Claude review starts once CI is green, which is when auto-merge
           # lands it. So it is set to merge only while it is what a dependency
           # fix looks like here, and anything wider waits for a person.
+          # The head is read before the files, so the merge below is pinned
+          # to a commit no newer than the one whose files were checked.
+          info=$(gh api "repos/$REPO/pulls/$pr")
+          sha=$(jq -r '.head.sha' <<<"$info")
           files=$(gh api --paginate "repos/$REPO/pulls/$pr/files?per_page=100" --jq '.[].filename')
           other=$(grep -vxE 'package\.json|package-lock\.json|\.github/workflows/[^/]+\.ya?ml' <<<"$files" || true)
           if [ -z "$files" ] || [ -n "$other" ]; then
@@ -254,10 +259,16 @@ jobs:
             echo "::error::Maintenance pull request #$pr changes the files listed in this step's log, which are not package.json, package-lock.json or a workflow, so it was not set to merge. Review it, then merge or close it."
             exit 1
           fi
+          # The skip-changelog label waives part of a check main requires, and
+          # a dependency fix passes that check without it.
+          if [ "$(jq -r 'any(.labels[]; .name == "skip-changelog")' <<<"$info")" = "true" ]; then
+            echo "::error::Maintenance pull request #$pr carries the skip-changelog label, which a dependency fix does not need, so it was not set to merge. Review it, then merge or close it."
+            exit 1
+          fi
 
           # claude-review.yml reviews the pull request but enables nothing, so
-          # auto-merge is turned on here. Once it is on, the Dependabot
-          # Auto-Merge sweep merges main into the pull request whenever it
-          # falls behind.
-          gh pr merge "$pr" --repo "$REPO" --squash --auto
+          # auto-merge is turned on here, for the head that was just checked.
+          # Once it is on, the Dependabot Auto-Merge sweep merges main into the
+          # pull request whenever it falls behind.
+          gh pr merge "$pr" --repo "$REPO" --squash --auto --match-head-commit "$sha"
           echo "Enabled squash auto-merge for #$pr."
