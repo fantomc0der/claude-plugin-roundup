@@ -79,13 +79,14 @@ export const agentList = () => json(['agent', 'list']).result?.agents ?? []
 
 export const liveAgentNames = () => agentList().map(a => a.name).filter(n => typeof n === 'string' && n.length > 0)
 
-export function agentState(name) {
-  const r = json(['agent', 'get', name], { allowError: true })
+// A target is an agent's name or the id of the pane hosting it; herdr's agent commands take either.
+export function agentState(target) {
+  const r = json(['agent', 'get', target], { allowError: true })
   if (r.error) return 'gone'
   return r.result?.agent?.agent_status ?? 'unknown'
 }
 
-export const readVisible = name => text(['agent', 'read', name, '--source', 'visible'], { allowError: true })
+export const readVisible = target => text(['agent', 'read', target, '--source', 'visible'], { allowError: true })
 
 export const readPane = paneId => text(['pane', 'read', paneId, '--source', 'visible'], { allowError: true })
 

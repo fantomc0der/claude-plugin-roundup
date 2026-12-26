@@ -1,6 +1,6 @@
 # herdr mechanics behind the CLI
 
-Verified against herdr 0.9.3 and Claude Code 2.1.296 on Windows. The installed binary is the authority: `herdr agent`, `herdr pane`, `herdr tab`, `herdr workspace` (no subcommand) print each group's syntax. Never run bare `herdr`, it attaches the TUI.
+Verified against herdr 0.9.3 and 0.9.5 and Claude Code 2.1.296 and 2.1.358 on Windows. The installed binary is the authority: `herdr agent`, `herdr pane`, `herdr tab`, `herdr workspace` (no subcommand) print each group's syntax. Never run bare `herdr`, it attaches the TUI.
 
 ## What the CLI does
 
@@ -15,12 +15,18 @@ Verified against herdr 0.9.3 and Claude Code 2.1.296 on Windows. The installed b
 - Picks a pane: the container's root pane for the first teammate in `tab` and `workspace`, otherwise `herdr pane split <earlier teammate pane> --direction right|down --cwd <cwd> --env ROUNDUP_...=... --no-focus`, alternating directions so the tab fills as a grid. In `workspace` layout every later teammate gets `herdr tab create --label <name> --env ...`.
 - The `--env` variables (`ROUNDUP_TEAM`, `ROUNDUP_NAME`, `ROUNDUP_KIND`, `ROUNDUP_LEAD`, `ROUNDUP_LEAD_SESSION_ID`, `ROUNDUP_DIR`, `ROUNDUP_BRIEF`) are inherited by the pane's shell and by `claude`, which is how the mod inside the teammate knows who it is. The tab or workspace created at `init` carries the team-level variables (`ROUNDUP_TEAM`, `ROUNDUP_DIR`, `ROUNDUP_LEAD`, `ROUNDUP_LEAD_SESSION_ID`) because its root pane goes to the first teammate before that teammate has a name; the mod then finds the teammate in the manifest by herdr's own `HERDR_PANE_ID`.
 - `herdr pane rename <pane> <name>` so the sidebar reads well.
-- `herdr agent start <name> --kind claude --pane <pane> --timeout 120000 -- --name <name> --append-system-prompt "<identity, role, brief path, lead name, kind rule>" --settings <settings.json> [--agent] [--model] [--permission-mode] [extra]`.
-- On `agent_not_ready`: reads the pane; if it is the folder-trust dialog and `--auto-trust` was given, sends `down enter`; otherwise exits 3 with the screen in `error.data.screen`.
-- Records the teammate in the manifest before any wait, then waits until the agent is idle **and** the pane shows the `❯` input box (herdr reports idle a few seconds before Claude accepts input; text typed in that gap is dropped). A `blocked` state must persist 12 seconds to fail, because a just-answered dialog still reads as blocked for a moment.
-- Kickoff: waits up to 5 seconds for the mod to stamp `kickoff: mod`; otherwise `herdr agent prompt <name> "Read your briefing at <brief> ..." --wait --until working --until blocked --timeout 20000`. On a stall it checks whether the text sits in the input box (then `enter`) or resends once. The JSON `kickoff` field is `working`, `blocked`, `mod`, `stalled`, or `skipped`.
+- Records the teammate in the manifest before any wait, then `herdr agent start <name> --kind claude --pane <pane> --timeout 10000 -- --name <name> --append-system-prompt "<identity, role, brief path, lead name, kind rule>" --settings <settings.json> [--agent] [--model] [--permission-mode] [extra]`.
+- `agent start` only answers once it sees an idle prompt. A teammate the mod kicks off goes straight to `working` and shows none until its first turn ends, so the wait is short and its `timeout` answer is normal. From there the CLI watches the pane itself until the agent is `working`, or idle **and** showing the `❯` input box (herdr reports idle a few seconds before Claude accepts input; text typed in that gap is dropped).
+- On `agent_not_ready`, or a `blocked` pane during that watch: reads the pane; if it is the folder-trust dialog and `--auto-trust` was given, sends `down enter` once; otherwise exits 3 with the screen in `error.data.screen`. After an answer, `blocked` must persist 12 seconds to fail, because a just-answered dialog still reads as blocked for a moment.
+- Any other error from `agent start` (`agent_pane_busy`, `agent_name_taken`, `agent_pane_not_found`) means herdr refused the launch: exit 3 with herdr's message, and whatever sits in the pane is left alone. A start that timed out with no agent showing up within 20 more seconds exits 3 with `not_started`.
+- herdr drops the agent's name when its start times out, so the CLI puts it back with `herdr agent rename <pane> <name>`.
+- Kickoff: waits up to 5 seconds for the mod to stamp `kickoff: mod`; otherwise `herdr agent prompt <pane> "Read your briefing at <brief> ..." --wait --until working --until blocked --timeout 20000`. On a stall it checks whether the text sits in the input box (then `enter`) or resends once. The JSON `kickoff` field is `working`, `blocked`, `mod`, `stalled`, or `skipped`.
 
-`roundup release`: `herdr agent prompt <name> "/exit"`, waits up to 10 s for the name to leave `herdr agent list`, then `herdr pane close` (or `herdr tab close` in `workspace` layout). Closing the pane is what actually ends the session; the `/exit` is a courtesy so the transcript flushes.
+`roundup release`: `herdr agent prompt <pane> "/exit"`, waits up to 10 s for the agent to leave the pane, then `herdr pane close` (or `herdr tab close` in `workspace` layout, while the pane is still in the tab it was given). Closing the pane is what actually ends the session; the `/exit` is a courtesy so the transcript flushes.
+
+## Names and panes
+
+herdr's agent name is an alias for the agent currently in a pane, not a property of the pane. herdr clears it when the agent exits, is released, or is replaced, and when `agent start` gives up waiting; the session keeps running in its pane either way. The pane id recorded in the manifest at spawn is therefore how the CLI finds a teammate: `status`, `read`, `wait`, `prompt`, `keys`, `release`, and the pane's focus button all go by pane, and fall back to the name only for a pane that was moved to another workspace (which changes its id and keeps the name). `gone` in `roundup status` means no agent is in the teammate's pane and none answers to its name. When you call herdr yourself, target the `paneId` from `roundup status`; the name works only while herdr still holds it.
 
 `roundup close`: releases everyone, then closes the tab or workspace only if `init` created it.
 
@@ -59,6 +65,8 @@ roundup status <team>
 herdr agent list | jq -c '.result.agents[] | {name, agent_status, pane_id, tab_id, workspace_id}'
 herdr workspace list | jq -c '.result.workspaces[] | {workspace_id, label, focused}'
 ```
+
+An agent herdr holds no name for has no `name` key in that list.
 
 JSON paths from creation calls: `workspace create` gives `.result.workspace.workspace_id`, `.result.tab.tab_id`, `.result.root_pane.pane_id`; `tab create` gives `.result.tab.tab_id`, `.result.root_pane.pane_id`; `pane split` gives `.result.pane.pane_id`.
 

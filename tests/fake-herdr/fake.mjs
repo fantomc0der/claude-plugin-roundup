@@ -4,9 +4,14 @@
 //
 // Scripting knobs in the state file:
 //   startBehavior[name]: 'ok' (default) | 'trust' (first start answers agent_not_ready with a trust dialog) | 'login' (same, with a login prompt)
+//     | 'timeout' (the session is already working when the start wait runs out, and herdr drops its name)
+//     | 'timeout-trust' (same, with a trust dialog up instead) | 'absent' (the start wait runs out and no session ever appears)
+//     A '-stuck' suffix on either trust behavior keeps the dialog up after it is answered.
 //   promptBehavior[name]: 'ok' (default) | 'stall-typed' (first --wait prompt stalls with the text left in the box) | 'stall-lost' (first --wait prompt stalls, nothing on screen)
-//   agents[name].statusScript: statuses handed out one per `agent get` before settling on `status`
-//   agents[name].screen: what `agent read` returns
+//   agents[key].name: the name herdr lists the agent under. Missing means the key itself; null means herdr dropped
+//     the name, so the agent answers to its pane id only
+//   agents[key].statusScript: statuses handed out one per `agent get` before settling on `status`
+//   agents[key].screen: what `agent read` returns
 import { readFileSync, writeFileSync } from 'node:fs'
 
 const file = process.env.ROUNDUP_FAKE_STATE
@@ -40,8 +45,11 @@ const flag = (name, dflt) => {
 const flags = name => argv.flatMap((a, i) => (a === name ? [argv[i + 1]] : []))
 const id = prefix => `${prefix}${state.nextId++}`
 
+const nameOf = key => (state.agents[key].name === undefined ? key : state.agents[key].name)
+const named = name => Object.keys(state.agents).find(key => nameOf(key) === name)
 const agentIn = paneId => Object.entries(state.agents).find(([, a]) => a.pane_id === paneId)?.[0]
-const target = t => (state.agents[t] ? t : agentIn(t))
+// Like herdr, an agent command takes a live name or the id of the pane hosting the agent, and answers with the agent's key here.
+const target = t => named(t) ?? agentIn(t)
 
 const newPane = (workspace_id, tab_id, env) => {
   const pane_id = `${workspace_id}:p${state.nextId++}`
@@ -132,9 +140,11 @@ if (group === 'pane') {
 }
 
 if (group === 'agent') {
-  const describe = name => {
-    const a = state.agents[name]
-    return { name, agent_status: a.status, pane_id: a.pane_id, tab_id: state.panes[a.pane_id]?.tab_id, workspace_id: state.panes[a.pane_id]?.workspace_id }
+  // herdr leaves `name` off an agent it holds no name for.
+  const describe = key => {
+    const a = state.agents[key]
+    const name = nameOf(key)
+    return { ...(name ? { name } : {}), agent_status: a.status, pane_id: a.pane_id, tab_id: state.panes[a.pane_id]?.tab_id, workspace_id: state.panes[a.pane_id]?.workspace_id }
   }
   if (sub === 'list') {
     const agents = Object.keys(state.agents).map(describe)
@@ -153,19 +163,38 @@ if (group === 'agent') {
   } else if (sub === 'start') {
     const name = rest[0]
     const pane_id = flag('--pane')
-    if (!state.panes[pane_id]) fail('pane_not_found', pane_id)
-    if (state.agents[name]) fail('agent_exists', name)
+    if (!state.panes[pane_id]) fail('agent_pane_not_found', `agent target pane ${pane_id} not found`)
+    if (named(name)) fail('agent_name_taken', `agent name ${name} is already used`)
     const claudeArgs = argv.slice(argv.indexOf('--') + 1)
     const behavior = state.startBehavior[name] ?? 'ok'
+    state.startBehavior[name] = 'ok'
+    if (agentIn(pane_id)) fail('agent_pane_busy', `agent target pane ${pane_id} is not an available shell`)
+    const trust = 'Do you trust the files in this folder?\n\n  1. Yes, proceed\n  2. No, exit\n'
+    // A name herdr dropped leaves its agent under the old key, so a later agent of that name takes another.
+    let key = name
+    while (state.agents[key]) key += '+'
     if (behavior === 'ok') {
-      state.agents[name] = { status: 'idle', pane_id, screen: 'Welcome to Claude Code\n\n❯ \n', claudeArgs, statusScript: ['working', 'idle'] }
-      out({ result: { agent: describe(name) } })
-    } else {
-      state.startBehavior[name] = 'ok'
-      const screen = behavior === 'trust' ? 'Do you trust the files in this folder?\n\n  1. Yes, proceed\n  2. No, exit\n' : 'Please log in to continue\n'
-      state.agents[name] = { status: 'blocked', pane_id, screen, claudeArgs, answered: false }
+      state.agents[key] = { name, status: 'idle', pane_id, screen: 'Welcome to Claude Code\n\n❯ \n', claudeArgs, statusScript: ['unknown', 'idle'] }
+      out({ result: { agent: describe(key) } })
+    } else if (behavior === 'trust' || behavior === 'trust-stuck' || behavior === 'login') {
+      state.agents[key] = { name, status: 'blocked', pane_id, screen: behavior === 'login' ? 'Please log in to continue\n' : trust, claudeArgs, answered: false, stuck: behavior === 'trust-stuck' }
       fail('agent_not_ready', `agent ${name} did not reach idle`)
+    } else {
+      if (behavior === 'timeout') state.agents[key] = { name: null, status: 'working', pane_id, screen: 'Read your briefing\n\nworking...', claudeArgs }
+      if (behavior.startsWith('timeout-trust')) state.agents[key] = { name: null, status: 'blocked', pane_id, screen: trust, claudeArgs, answered: false, stuck: behavior === 'timeout-trust-stuck' }
+      fail('timeout', 'timed out waiting for agent startup')
     }
+  } else if (sub === 'rename') {
+    const key = target(rest[0])
+    if (!key) fail('agent_not_found', `agent target ${rest[0]} not found`)
+    if (rest[1] === '--clear') {
+      state.agents[key].name = null
+    } else {
+      const holder = named(rest[1])
+      if (holder && holder !== key) fail('agent_name_taken', `agent name ${rest[1]} is already used`)
+      state.agents[key].name = rest[1]
+    }
+    out({ result: { agent: describe(key) } })
   } else if (sub === 'send-keys') {
     const name = target(rest[0])
     if (!name) fail('agent_not_found', `agent target ${rest[0]} not found`)
@@ -174,8 +203,10 @@ if (group === 'agent') {
     if (a.status === 'blocked' && !a.answered) {
       a.answered = true
       // A just-answered dialog still reads as blocked for a moment, then the prompt box appears.
-      a.statusScript = ['blocked', 'blocked', 'blocked', 'idle']
-      a.screen = 'Welcome to Claude Code\n\n❯ \n'
+      if (!a.stuck) {
+        a.statusScript = ['blocked', 'blocked', 'blocked', 'idle']
+        a.screen = 'Welcome to Claude Code\n\n❯ \n'
+      }
     } else if (rest.slice(1).includes('enter') && a.pendingText) {
       a.status = 'working'
       a.screen = `${a.pendingText}\n\nworking...`

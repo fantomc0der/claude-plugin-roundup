@@ -125,13 +125,29 @@ export function init({ team, lead, leadSessionId, layout = 'auto', defaultLayout
   })
 }
 
+// The live herdr agent that is a teammate, or undefined when its session is gone. herdr's agent name
+// is an alias it clears when the agent exits or is replaced, and when a start gives up waiting, while
+// the pane recorded at spawn keeps hosting the session, so the pane is matched first. The name covers
+// a pane moved to another workspace, which changes its id and keeps the name. A row without a name,
+// like the lead's own pane, can only ever match by pane.
+export function locate(entry, agents = herdr.agentList()) {
+  return agents.find(a => a.pane_id === entry.paneId) ?? agents.find(a => a.name === entry.name)
+}
+
+// What to hand herdr's agent commands for a teammate: the pane hosting it. A name the manifest does
+// not hold, or a teammate that is not live, is passed as given so herdr's own error names it.
+export function target(team, name) {
+  const entry = manifest.findTeammate(manifest.load(team), name)
+  return (entry && locate(entry)?.pane_id) || name
+}
+
 export function status(team) {
   const m = manifest.load(team)
-  const live = new Map()
-  if (m.status === 'open') {
-    // The lead's own pane shows up in the list with a null name and must be skipped, not keyed.
-    for (const a of herdr.agentList()) if (typeof a.name === 'string' && a.name) live.set(a.name, a.agent_status)
-  }
+  const agents = m.status === 'open' ? herdr.agentList() : []
+  const teammates = m.teammates.map(t => {
+    const live = locate(t, agents)
+    return { ...t, paneId: live?.pane_id ?? t.paneId, state: live?.agent_status ?? 'gone' }
+  })
   return {
     team: m.team,
     status: m.status,
@@ -141,7 +157,7 @@ export function status(team) {
     leadSessionId: m.leadSessionId,
     dir: m.dir,
     herdr: m.herdr,
-    teammates: m.teammates.map(t => ({ ...t, state: live.get(t.name) ?? 'gone' })),
+    teammates,
     released: m.released.map(t => t.name),
   }
 }
@@ -151,19 +167,19 @@ export async function release(team, name) {
   const entry = manifest.findTeammate(m, name)
   if (!entry) throw new CliError('no_teammate', `no teammate '${name}' in team '${team}'`)
   // A typed /exit lets the session flush its transcript; closing the pane is what actually ends it.
-  if (herdr.agentState(name) !== 'gone') {
-    herdr.json(['agent', 'prompt', name, '/exit'], { allowError: true })
+  const live = locate(entry)
+  const paneId = live?.pane_id ?? entry.paneId
+  if (live) {
+    herdr.json(['agent', 'prompt', paneId, '/exit'], { allowError: true })
     for (let i = 0; i < 10; i++) {
-      if (!herdr.liveAgentNames().includes(name)) break
+      if (!herdr.agentList().some(a => a.pane_id === paneId)) break
       await sleep(1)
     }
   }
-  if (m.layout === 'workspace' && entry.tabId) {
-    const closed = herdr.json(['tab', 'close', entry.tabId], { allowError: true })
-    if (closed.error) herdr.json(['pane', 'close', entry.paneId], { allowError: true })
-  } else {
-    herdr.json(['pane', 'close', entry.paneId], { allowError: true })
-  }
+  // The teammate's own tab goes with it unless its pane was moved out, into a tab the team did not create.
+  const ownTab = m.layout === 'workspace' && entry.tabId && (live?.tab_id ?? entry.tabId) === entry.tabId
+  const closed = ownTab ? herdr.json(['tab', 'close', entry.tabId], { allowError: true }) : undefined
+  if (!closed || closed.error) herdr.json(['pane', 'close', paneId], { allowError: true })
   manifest.update(team, current => {
     const i = current.teammates.findIndex(t => t.name === name)
     if (i >= 0) {

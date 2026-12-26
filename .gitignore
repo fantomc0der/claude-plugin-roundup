@@ -1,6 +1,7 @@
 node_modules/
 .omc/
 .claude-plugin/types/
+.claude/worktrees/
 *.log
 .DS_Store
 Thumbs.db

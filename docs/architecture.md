@@ -67,22 +67,29 @@ sequenceDiagram
   R->>H: pane split / tab create --env ROUNDUP_* --no-focus
   H-->>R: pane_id
   R->>R: copy brief to briefs/<name>.md, append teammate to manifest (kickoff: pending)
-  R->>H: agent start name --kind claude --pane id -- --name name --append-system-prompt .. --settings .. [--agent] [--model]
-  alt agent_not_ready, trust dialog, --auto-trust
-    R->>H: agent send-keys name down enter
-  else other dialog
-    R-->>S: exit 3 with the screen in error.data
-  end
-  R->>H: poll agent get + agent read --source visible until idle AND prompt box visible
+  R->>H: agent start name --kind claude --pane id --timeout 10000 -- --name name --append-system-prompt .. --settings .. [--agent] [--model]
   alt mod present in teammate
     M->>T: session.start: $.prompt.submit(brief kickoff, asUser)
     M->>R: manifest kickoff = mod
-  else no mod after 5 s
-    R->>H: agent prompt name "Read your briefing at .." --wait --until working
+    H-->>R: timeout, the session is working and herdr drops its name
+  else no mod
+    H-->>R: the agent, once idle
+  end
+  R->>H: poll agent get id + agent read id --source visible until working, or idle AND prompt box visible
+  alt blocked on the trust dialog, --auto-trust
+    R->>H: agent send-keys id down enter
+  else other dialog, refused start, or no session
+    R-->>S: exit 3 with the screen in error.data
+  end
+  R->>H: agent rename id name when herdr no longer holds the name
+  alt kickoff is not mod after 5 s
+    R->>H: agent prompt id "Read your briefing at .." --wait --until working
     R->>R: on stall, press enter if the text is in the box, else resend once
   end
   R-->>S: { name, paneId, tabId, kickoff: working | mod | stalled | skipped }
 ```
+
+After `agent start`, every herdr call for a teammate targets its pane id (`id` above). herdr's agent name is an alias it clears when the agent exits or is replaced and when a start times out, while the pane keeps hosting the session, so `roundup status`, `read`, `wait`, `prompt`, `keys`, `release`, and the pane's focus button find a teammate by the pane recorded in the manifest and fall back to the name only for a pane moved to another workspace.
 
 ## Layout decision
 

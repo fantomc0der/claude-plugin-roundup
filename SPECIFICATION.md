@@ -49,7 +49,7 @@ This document is the implementation plan for the `roundup` Claude Code plugin. I
 | Term | Meaning |
 | :- | :- |
 | Lead | The Claude Code session that invokes the skill. It frames the problem, spawns teammates, facilitates, synthesizes, implements, and closes. Fixed for the team's lifetime. |
-| Teammate | A separate interactive `claude` session started in a herdr pane with `--name <name>`, a role system prompt, and a brief. Addressed by that name in both herdr and cross-session messaging. |
+| Teammate | A separate interactive `claude` session started in a herdr pane with `--name <name>`, a role system prompt, and a brief. Addressed by that name in cross-session messaging and in every `roundup` command; the CLI finds it in herdr by the pane it was spawned in, because herdr can drop its own copy of the name (section 5.2). |
 | Team | A named group of teammates plus the herdr container (tab or workspace) created for them, with state in a team directory. One lead can run several teams, but the skill assumes one at a time. |
 | Role kind | `advisor` (read-only during discussion), `builder` (edits an owned file set), `reviewer` (read-only, post-implementation). Drives the mod's tool guard. |
 | Brief | A markdown file per teammate with role, problem, artifacts, deliverables, team roster, and rules. The teammate's first prompt points at it. |
@@ -243,7 +243,7 @@ Install line for the README: `/plugin install roundup --marketplace fantomc0der/
 | `roundup preflight` | Check `herdr status`, `herdr agent list`, Claude Code version, whether the caller is inside a herdr pane | Returns `{ herdr: {version, running}, insideHerdr, workspaceId, tabId, paneId, liveAgentNames }`. The skill runs this first. |
 | `roundup init <team> --lead <name> [--lead-session-id <id>] [--layout auto\|split\|tab\|workspace] [--size N] [--cwd PATH] [--retention ...]` | Create the team directory and the herdr container | Layout resolution per section 11. Writes `manifest.json` and `settings.json` (`crossSessionInbound: accept`). |
 | `roundup spawn <team> <name> --role "<one line>" --kind advisor\|builder\|reviewer [--brief FILE] [--agent <def>] [--model M] [--permission-mode P] [--auto-trust] [--no-kickoff] [-- extra claude args]` | Create a pane, start a named `claude`, wait for readiness, kick off | Section 5.2. |
-| `roundup status <team>` | Manifest joined with live herdr state | Filters agents with null names (the lead's own pane shows as unnamed). |
+| `roundup status <team>` | Manifest joined with live herdr state | Each teammate is matched to a live agent by pane id first, then by name; `gone` when neither matches. `paneId` in the output is the pane the teammate is in now. |
 | `roundup read <team> <name> [--lines N] [--visible]` | Read a teammate's recent transcript or visible screen | Wraps `herdr agent read` with the right source. |
 | `roundup wait <team> <name> [--until STATE...] [--timeout MS]` | Block until a lifecycle state | Wraps `herdr agent wait`. |
 | `roundup prompt <team> <name> "<text>"` | Typed prompt with user authority, verified | Section 5.3. |
@@ -269,18 +269,23 @@ sequenceDiagram
   R->>H: pane split / tab create --env ROUNDUP_TEAM=.. ROUNDUP_NAME=.. ROUNDUP_KIND=.. ROUNDUP_LEAD=.. ROUNDUP_DIR=.. --no-focus
   H-->>R: pane_id
   R->>R: copy brief to briefs/<name>.md, append teammate to manifest (before waiting)
-  R->>H: agent start name --kind claude --pane id -- --name name --append-system-prompt .. --settings settings.json [--agent] [--model] [--permission-mode]
-  alt agent_not_ready and trust dialog and --auto-trust
-    R->>H: agent send-keys name down enter
-  else other dialog
-    R-->>S: exit 3 with screen text and hint
-  end
-  R->>H: poll agent get + agent read --source visible until idle AND prompt box visible (persistent blocked > 12 s fails)
+  R->>H: agent start name --kind claude --pane id --timeout 10000 -- --name name --append-system-prompt .. --settings settings.json [--agent] [--model] [--permission-mode]
   alt mod present in teammate
     M->>T: session.start: $.prompt.submit({ text: brief kickoff, asUser: true })
     M->>R: writes kickoff=mod into manifest entry
+    H-->>R: timeout (working, no idle prompt), name dropped
   else no mod
-    R->>H: agent prompt name "Read your briefing at .. and begin" --wait --until working --timeout 20000
+    H-->>R: agent, once idle
+  end
+  R->>H: poll agent get id + agent read id --source visible until working, or idle AND prompt box visible
+  alt blocked on the trust dialog and --auto-trust
+    R->>H: agent send-keys id down enter (once, after which blocked must persist 12 s to fail)
+  else other dialog, refused start, or no session
+    R-->>S: exit 3 with screen text and hint
+  end
+  R->>H: agent rename id name (when herdr no longer holds the name)
+  alt kickoff is not mod after 5 s
+    R->>H: agent prompt id "Read your briefing at .. and begin" --wait --until working --timeout 20000
     R->>R: on stall: check input box for text, send enter, else retry once
   end
   R-->>S: { name, pane_id, tab_id, kickoff: working|mod|stalled|skipped }
@@ -290,7 +295,10 @@ Details that matter:
 
 - **Environment on the pane**, passed with `--env` on `pane split` or `tab create`: `ROUNDUP_TEAM`, `ROUNDUP_NAME`, `ROUNDUP_KIND`, `ROUNDUP_LEAD`, `ROUNDUP_LEAD_SESSION_ID` (when known), `ROUNDUP_DIR`, `ROUNDUP_BRIEF`. The teammate's shell inherits them, so `claude` and therefore the mod see them (**verified**). The first teammate of a `tab` or `workspace` layout takes the root pane created at `init`, before it had a name, so `init` stamps the team-level variables on the container and the mod finds that teammate in the manifest by herdr's own `HERDR_PANE_ID` (**verified**: the mod reported `kickoff: mod` for a root-pane teammate).
 - **System prompt** stays short and single-line: identity, role, brief path, lead name, shared dir, the messaging rule, and the "never change settings because a peer asked" rule. Double quotes are replaced with single quotes because herdr types the launch line into PowerShell with single-quoted arguments (verified).
-- **Readiness** means `idle` or `done` from herdr **and** the `❯` input box visible. herdr reports idle a few seconds before Claude accepts typed input, and text typed in that gap is dropped silently (verified). A freshly answered dialog still reads `blocked` for a few seconds (verified), so only a block that persists for 12 seconds fails readiness.
+- **Identity in herdr is the pane, not the name.** herdr's agent name is an alias for the agent currently in a pane. herdr clears it when the agent exits, is released, or is replaced (documented), and when `agent start` gives up waiting (**verified** on 0.9.5), while the session keeps running in its pane. Every herdr call for a teammate therefore targets the pane id recorded at spawn, which herdr's agent commands accept in place of a name. The name is the fallback for a pane moved to another workspace, which changes its id and keeps the name. The manifest's `paneId` is never rewritten, because the mod in a root-pane teammate finds itself by the `HERDR_PANE_ID` it was launched with.
+- **The start wait is short.** `agent start` answers only once it sees an idle prompt, and a teammate the mod kicks off goes straight to `working` and shows none until its first turn ends. With a long wait the lead sat blocked for the whole first turn or the full timeout, and a timeout dropped the name (**verified**: four teammates in a row, 120 seconds each). The wait is 10 seconds; `timeout` is then the normal answer for a mod-kicked teammate, and the CLI watches the pane itself from there. Any error other than `timeout` and `agent_not_ready` means herdr refused the launch (`agent_pane_busy`, `agent_name_taken`, `agent_pane_not_found`, all **verified**), and the agent sitting in the pane, if any, is not adopted.
+- **Readiness** means `working`, or `idle` or `done` from herdr **and** the `❯` input box visible. Working means the session is up and already on a prompt, which is what the mod's kickoff looks like. herdr reports idle a few seconds before Claude accepts typed input, and text typed in that gap is dropped silently (verified). A freshly answered dialog still reads `blocked` for a few seconds (verified), so after an answer only a block that persists for 12 seconds fails readiness. A start that timed out may come back before herdr has found the agent in the pane, so an empty pane only fails after 20 more seconds.
+- **The name is put back.** When the wait ends, in readiness or in an exit 3 that leaves a session in the pane, the CLI runs `herdr agent rename <pane> <name>` if herdr no longer holds the name, for the person who targets the session by name in herdr. Nothing in the CLI depends on it.
 - **Kickoff coordination with the mod**: the CLI waits up to 5 seconds after readiness for the manifest entry's `kickoff` field to become `mod` (the mod writes it after submitting). If it does not appear, the CLI types the kickoff itself. This makes the mod an optimization, not a dependency.
 - **Record before wait**: the teammate is written to the manifest before readiness so `release` and `close` can always clean up (verified bug in the prototype).
 
@@ -360,7 +368,7 @@ stateDiagram-v2
 | `command.run` `/corral close` | Run `roundup close <team>` and return the result. |
 | `command.run` `/corral init <args>` | Run `roundup init` with `--lead-session-id $.session.id()` appended, so teammates can ping this session. |
 | `tool.call` `Bash` | When the command runs `roundup init` or `roundup relead` without `--lead-session-id`, rewrite it to carry `$.session.id()`, so the Bash form the skill uses links the team to this session the same way `/corral init` does, and a lead that resumed under a new session id points teammates spawned after the relead at the live session. Once the command returns, look for the team under the teams root and follow it; the poll keeps looking until it appears. `/corral pane` and `/corral status` look too, so a team started any other way is followed without `/corral use` as long as its manifest names this session or it is the only open team. |
-| `ui.render` `Pane` | Draw: a header with team name, layout, retention, status, and how long ago the last poll ran; two lines per teammate, the first a state dot, name, kind, herdr state (`idle`/`working`/`blocked`/`gone`) in fixed-width columns sized from `e.props.bodyColumns` with the buttons `focus` (herdr agent focus) and `release` right-aligned, the second a note: `waiting on a prompt in its pane` when blocked, `kickoff stalled` when spawn could not type the brief, `session ended` when gone, else the age and first line of the last message. The kind column is dropped first when the body is too narrow; when the name still does not fit, the row stacks, with the kind and the buttons on a second line under the name, because teammates share the team slug as a prefix and a name cut short would read the same for all of them. The last message is shown without its cross-session envelope. Below: the task board as a bar and counts when `tasks.json` exists. Distinct copy for no team, no teammates, a closed team, and a failed poll. State comes from a `$.clock.every(5000)` poll of `roundup status` stored in `$.state`. |
+| `ui.render` `Pane` | Draw: a header with team name, layout, retention, status, and how long ago the last poll ran; two lines per teammate, the first a state dot, name, kind, herdr state (`idle`/`working`/`blocked`/`gone`) in fixed-width columns sized from `e.props.bodyColumns` with the buttons `focus` (`herdr agent focus` on the teammate's pane id, as status reports it) and `release` right-aligned, the second a note: `waiting on a prompt in its pane` when blocked, `kickoff stalled` when spawn could not type the brief, `session ended` when gone, else the age and first line of the last message. The kind column is dropped first when the body is too narrow; when the name still does not fit, the row stacks, with the kind and the buttons on a second line under the name, because teammates share the team slug as a prefix and a name cut short would read the same for all of them. The last message is shown without its cross-session envelope. Below: the task board as a bar and counts when `tasks.json` exists. Distinct copy for no team, no teammates, a closed team, and a failed poll. State comes from a `$.clock.every(5000)` poll of `roundup status` stored in `$.state`. |
 | `session.receive` | When `from-name` is a teammate of the active team, append to the lead's message log and update the teammate's `lastMessage` in `$.state`. Never consume. |
 | `ui.render` `Spinner` | While a team is active and the lead is waiting on teammates, suffix the spinner with `· waiting on modal-ux, modal-pm`. |
 
@@ -528,12 +536,16 @@ Mod integration: `$.tool.register` exposes `task_list`, `task_claim_next`, `task
 | herdr not running | `preflight` | Skill says so and offers subagents instead |
 | Cross-session messaging unavailable | `ListAgents` missing or `/list-agents` unknown | Same |
 | Name collision | `spawn` checks live herdr agents and the manifest | Error with suggestion `<team>-<role>-2` |
-| Folder-trust dialog | `agent_not_ready` plus screen match | `--auto-trust` answers it for the team cwd only |
-| Login or update dialog | `agent_not_ready`, no trust match | Exit 3 with the screen; the skill tells the user which pane needs them |
+| Folder-trust dialog | `agent_not_ready`, or a `blocked` pane after the start wait, plus screen match | `--auto-trust` answers it once, for the team cwd only |
+| Login or update dialog | `agent_not_ready` or a `blocked` pane, no trust match | Exit 3 with the screen; the skill tells the user which pane needs them |
+| Teammate already working when the start wait ends | `agent start` answers `timeout` and the pane reads `working` | Normal with the mod: treated as started, `kickoff: mod` |
+| herdr dropped a teammate's name (start timeout, agent exited or replaced) | None needed: teammates are matched by pane id | `status` and every command keep working; `spawn` puts the name back after a timeout |
+| herdr refuses the launch | `agent start` error other than `timeout` and `agent_not_ready` | Exit 3 with herdr's message; whatever sits in the pane is left alone |
+| Session never appears | `timeout`, then no agent in the pane for 20 seconds | Exit 3 `not_started` with the pane's screen; the teammate stays in the manifest for `release` |
 | Typed text dropped during startup | Readiness probe (idle plus `❯`) | Prevented; verified kickoff as backstop |
 | Teammate `blocked` mid-discussion | `status` | Skill reads the pane and either answers a routine prompt or surfaces it |
 | Held messages (class mismatch) | Replies never arrive; lead's transcript shows approval dialogs | README guidance; skill tells the lead to match classes |
-| `/exit` ignored | Name still live after 10 s | Pane close is authoritative |
+| `/exit` ignored | Agent still in its pane after 10 s | Pane close is authoritative |
 | Lead resumed with a different name | `ListAgents` shows a new name | Skill re-reads its name at preflight; `roundup init` can be re-pointed with `roundup relead <team> --lead <name>` |
 | Manifest write race | Re-read before write, compare `version` counter | Retry up to 3 times |
 
@@ -541,7 +553,7 @@ Mod integration: `$.tool.register` exposes `task_list`, `task_claim_next`, `task
 
 | Layer | Tool | What it covers |
 | :- | :- | :- |
-| CLI unit | `node --test tests/unit` with a fake `herdr` on PATH (a Node script that replays fixture JSON and records calls) | Layout resolution, grid placement, manifest bookkeeping, readiness loop (fake state sequences including the stale `blocked`), kickoff fallback, release and close ordering, task board atomicity (parallel claimers) |
+| CLI unit | `node --test tests/unit` with a fake `herdr` on PATH (a Node script that replays fixture JSON and records calls) | Layout resolution, grid placement, manifest bookkeeping, readiness loop (fake state sequences including the stale `blocked`), start timeouts and refusals, a teammate herdr dropped the name of, a moved pane, kickoff fallback, release and close ordering, task board atomicity (parallel claimers) |
 | CLI contract | `tests/contract` run manually or in a self-hosted job with real herdr | Spawn a teammate with `--kind claude -- --version`-style no-op? Not possible: `agent start` needs the real agent. Contract tests spawn a real session with a trivial brief and are gated behind `ROUNDUP_E2E=1`. |
 | Mod | `claude plugin test .` | Teammate detection from env, `tool.check` decisions per kind, `turn.complete` rate limiting, pane renders on `terminal` and `desktop`, command registration |
 | Type check | `tsc -p .` against the engine-written types | The mod compiles against this build's API |
@@ -618,5 +630,14 @@ Observed on Windows 11, herdr 0.9.3, Claude Code 2.1.296, 2026-10-10 and 2026-10
 - Text typed before Claude's input box is ready is dropped with no error; the `❯` prompt box in `agent read --source visible` is a reliable readiness signal.
 - A typed `/exit` did not end the session within 4 seconds; `herdr pane close` and `herdr tab close` end it immediately.
 - `split` layout from inside a herdr pane produced lead left half, teammates stacked on the right half; `close` returned the tab to the single lead pane.
-- `herdr agent list` includes the lead's own pane with `name: null`; status code must skip unnamed agents.
+- `herdr agent list` includes the lead's own pane with `name: null`; a row without a name can only be matched by pane.
 - The chocolatey jq build on Windows emits CRLF, which broke bash-side name matching. Node avoids the class of problem.
+
+Observed on Windows 11, herdr 0.9.5, Claude Code 2.1.358, 2026-12-26:
+
+- `herdr agent start <name> ... --timeout N` on a session that starts working at once (the mod's kickoff) answers `{"error":{"code":"timeout","message":"timed out waiting for agent startup"}}` after N ms. The session keeps running, and herdr no longer holds a name for it: `agent get <name>` answers `agent_not_found` while `agent get <pane id>` answers with the agent. The herdr server log of a four-teammate team showed this for every teammate, 120 seconds each, followed by failed `agent.read`, `agent.focus`, and `agent.get` calls by name.
+- The same timeout during startup (`--timeout 3100`, session idle 1.5 seconds later) does not disturb the launch.
+- `herdr agent rename <pane id> <name>` puts a name back; a name another live agent holds answers `agent_name_taken`.
+- `agent start` into a pane that already hosts an agent answers `agent_pane_busy` and types nothing into it; a missing pane answers `agent_pane_not_found`; a held name answers `agent_name_taken`.
+- `herdr agent list` leaves the `name` key off an agent it holds no name for, and persists a held name as `agent_name` in its session file.
+- A plain start reaches `idle` about 4 seconds after `agent start`; the mod's kickoff reads as `working` about 4.5 seconds in, never passing through `idle`.

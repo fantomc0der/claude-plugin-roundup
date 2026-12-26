@@ -188,9 +188,10 @@ async function releaseTeammate($: EngineInterface, team: string, name: string): 
   await refresh($)
 }
 
-async function focusTeammate($: EngineInterface, name: string): Promise<void> {
+// By pane, as status reports it: herdr's own name for a teammate is an alias it can drop while the session lives on.
+async function focusTeammate($: EngineInterface, paneId: string): Promise<void> {
   const bin = (await $.env.get('HERDR_BIN_PATH')) ?? 'herdr'
-  await $.process.run([bin, 'agent', 'focus', name], { timeoutMs: 5_000 })
+  await $.process.run([bin, 'agent', 'focus', paneId], { timeoutMs: 5_000 })
 }
 
 
@@ -512,7 +513,7 @@ export const register: Register = (on, options) => {
           const note = teammateNote(t, now)
           const buttons = (
             <Box flexDirection="row" gap={1} flexShrink={0}>
-              <Button key={`focus:${t.name}`} label="focus" dimColor={t.state === 'gone'} hover={{ bold: true }} onPress={() => void focusTeammate($, t.name).catch(() => undefined)} />
+              <Button key={`focus:${t.name}`} label="focus" dimColor={t.state === 'gone'} hover={{ bold: true }} onPress={() => void focusTeammate($, t.paneId).catch(() => undefined)} />
               <Button key={`release:${t.name}`} label="release" hover={{ bold: true }} onPress={() => void releaseTeammate($, view.team, t.name).catch(() => undefined)} />
             </Box>
           )
