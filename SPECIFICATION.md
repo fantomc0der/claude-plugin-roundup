@@ -115,7 +115,7 @@ roundup/
 ├── .github/
 │   ├── workflows/
 │   │   ├── ci.yml               # validate, type-check, unit tests, mod tests
-│   │   └── release.yml          # tag-driven GitHub release
+│   │   └── release.yml          # publishes when a release lands on main
 │   ├── ISSUE_TEMPLATE/
 │   └── PULL_REQUEST_TEMPLATE.md
 ├── bin/
@@ -157,7 +157,8 @@ roundup/
 │   ├── architecture.md
 │   ├── comparison.md            # vs native agent teams, subagents, OMC team
 │   └── windows.md
-├── CHANGELOG.md
+├── changelog/                   # unreleased.md plus one file per release
+├── CHANGELOG.md                 # index of the files under changelog/
 ├── LICENSE                      # MIT
 ├── README.md
 └── SPECIFICATION.md             # this file
@@ -559,11 +560,15 @@ Mod integration: `$.tool.register` exposes `task_list`, `task_claim_next`, `task
 6. `tsc -p .` against the vendored `types/vendor/claude-code.d.ts`.
 7. Windows job additionally runs the CLI unit tests under Git Bash to cover `cygpath` conversion.
 
-`release.yml` on tag `v*`:
+A release is one command on an up-to-date `main`, `npm run release -- <major|minor|patch|x.y.z>`: it branches `release/vX.Y.Z`, bumps the manifests, moves `changelog/unreleased.md` into `changelog/X.Y.Z.md`, runs the release check and the unit tests, opens the pull request, turns on auto-merge, and waits for it to land and for the release to appear. Run again after an interruption, it finishes what the earlier run started.
 
-1. Check the tag equals `version` in `plugin.json`.
-2. Extract the matching `CHANGELOG.md` section.
-3. Create a GitHub release with that body.
+`release.yml` on a push to `main` that changes a `changelog/<version>.md`, or started by hand:
+
+1. `node scripts/release.mjs publish` reads `version` from `plugin.json`.
+2. If that version has a changelog file and no GitHub release, it checks the manifests against the changelog and creates the release, tagging the merge commit `vX.Y.Z`, with the file as the body.
+3. Otherwise it does nothing, so a repeated or manual run is safe.
+
+No tag is pushed by hand.
 
 No npm publish: installation is through the marketplace file in this repo.
 
@@ -576,7 +581,7 @@ Branch policy once the first release is out: feature branches, PRs into `main`, 
 - `docs/comparison.md`: roundup versus native agent teams, subagents, OMC `/team`, including the honest list of what native teams do better.
 - `docs/windows.md`: PowerShell launch line quoting, CRLF, Git Bash paths, WSL boundary.
 - `.claude/CLAUDE.md`: conventions for developing the repo (no root CLAUDE.md, run `claude --plugin-dir .` to test, never commit to main, keep prose unwrapped, no changelog comments).
-- `CHANGELOG.md`: Keep a Changelog format.
+- `changelog/`: `unreleased.md` for what has landed since the last release and one file per release, in Keep a Changelog format; `CHANGELOG.md` is the index.
 
 ## 19. Milestones
 
