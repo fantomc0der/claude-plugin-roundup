@@ -12,6 +12,7 @@
 //     the name, so the agent answers to its pane id only
 //   agents[key].statusScript: statuses handed out one per `agent get` before settling on `status`
 //   agents[key].screen: what `agent read` returns
+//   moved[oldPaneId]: the id a pane has since it was moved to another workspace
 import { readFileSync, writeFileSync } from 'node:fs'
 
 const file = process.env.ROUNDUP_FAKE_STATE
@@ -128,6 +129,11 @@ if (group === 'pane') {
     if (!state.panes[rest[0]]) fail('pane_not_found', rest[0])
     state.panes[rest[0]].label = rest[1]
     out({ result: {} })
+  } else if (sub === 'get') {
+    // The one command that still takes the id a pane had before it moved to another workspace.
+    const pane = state.panes[state.moved?.[rest[0]] ?? rest[0]]
+    if (!pane) fail('pane_not_found', `pane ${rest[0]} not found`)
+    out({ result: { pane: { pane_id: pane.pane_id, tab_id: pane.tab_id, workspace_id: pane.workspace_id } } })
   } else if (sub === 'close') {
     if (!state.panes[rest[0]]) fail('pane_not_found', rest[0])
     closePane(rest[0])

@@ -71,6 +71,15 @@ test('init refuses a second open team with the same slug and a bad slug', () => 
   assert.equal(box.run('init', 'Modal', '--lead', 'l').error.code, 'bad_team')
 })
 
+// What herdr does to a pane moved to another workspace: a new id, and the old one answered by `pane get` alone.
+function movePane(s, from, to) {
+  const [workspace_id] = to.split(':')
+  s.panes[to] = { ...s.panes[from], pane_id: to, workspace_id, tab_id: `${workspace_id}:t1` }
+  delete s.panes[from]
+  s.moved = { ...s.moved, [from]: to }
+  for (const a of Object.values(s.agents)) if (a.pane_id === from) a.pane_id = to
+}
+
 function spawnTwo(box, layout = 'tab') {
   const init = box.run('init', 'modal', '--lead', 'lead-1', '--layout', layout, '--size', '2')
   assert.equal(init.status, 0, init.stderr)
@@ -283,6 +292,12 @@ test('a start herdr refuses never adopts the agent already sitting in the pane',
   assert.equal(calls(state, 'agent', 'rename').length, 0)
   assert.equal(calls(state, 'agent', 'prompt').length, 0)
   assert.equal(state.agents.squatter.name, undefined)
+  assert.equal(box.manifest('modal').teammates[0].kickoff, 'refused')
+  assert.equal(box.run('status', 'modal').json.teammates[0].state, 'gone', 'the agent holding the pane is not the teammate')
+  assert.equal(box.run('keys', 'modal', 'modal-pm', 'esc').status, 1)
+  assert.equal(box.run('release', 'modal', 'modal-pm').status, 0)
+  assert.equal(calls(box.herdrState(), 'agent', 'prompt').length, 0)
+  assert.equal(box.herdrState().calls.some(c => c[0] === 'agent' && c[1] === 'send-keys'), false)
 })
 
 test('spawn rejects bad names, duplicate names, unknown kinds, and closed teams', () => {
@@ -325,17 +340,46 @@ test('status finds a teammate herdr dropped the name of by its pane, whoever hol
   assert.equal(contested.paneId, ux.paneId)
 })
 
-test('status follows a teammate whose pane moved to another workspace, by its name', () => {
+test('status and commands follow a teammate whose pane moved to another workspace, with or without its name', () => {
   const box = sandbox()
-  spawnTwo(box)
+  const { ux } = spawnTwo(box)
   box.patchState(s => {
-    s.agents['modal-ux'].pane_id = 'w7:p1'
+    movePane(s, ux.paneId, 'w7:p1')
+    s.agents['modal-ux'].name = null
     s.agents['modal-ux'].status = 'done'
   })
   const moved = box.run('status', 'modal').json.teammates.find(t => t.name === 'modal-ux')
   assert.equal(moved.state, 'done')
   assert.equal(moved.paneId, 'w7:p1')
-  assert.equal(box.manifest('modal').teammates.find(t => t.name === 'modal-ux').paneId !== 'w7:p1', true, 'the manifest keeps the pane the teammate was spawned in')
+  assert.equal(box.manifest('modal').teammates.find(t => t.name === 'modal-ux').paneId, ux.paneId, 'the manifest keeps the pane the teammate was spawned in')
+  assert.deepEqual(box.run('keys', 'modal', 'modal-ux', 'esc').json.sent, ['esc'])
+  assert.equal(calls(box.herdrState(), 'agent', 'send-keys').at(-1)[2], 'w7:p1')
+})
+
+test('an agent elsewhere that holds the name of an ended teammate is never taken for it', () => {
+  const box = sandbox()
+  const { ux } = spawnTwo(box)
+  box.patchState(s => {
+    delete s.agents['modal-ux']
+    s.panes['w7:p7'] = { ...s.panes[ux.paneId], pane_id: 'w7:p7', workspace_id: 'w7', tab_id: 'w7:t7' }
+    s.agents.stranger = { name: 'modal-ux', status: 'working', pane_id: 'w7:p7', screen: '❯ \n' }
+  })
+  const ended = box.run('status', 'modal').json.teammates.find(t => t.name === 'modal-ux')
+  assert.equal(ended.state, 'gone')
+  assert.equal(ended.paneId, ux.paneId)
+  assert.equal(box.run('keys', 'modal', 'modal-ux', 'esc').error.code, 'agent_not_found')
+  // Nor once the teammate's own pane is closed, which leaves the name as the only thing in common.
+  box.patchState(s => delete s.panes[ux.paneId])
+  assert.equal(box.run('status', 'modal').json.teammates.find(t => t.name === 'modal-ux').state, 'gone')
+  assert.equal(box.run('keys', 'modal', 'modal-ux', 'esc').error.code, 'agent_not_found')
+  assert.equal(box.run('prompt', 'modal', 'modal-ux', 'Are you there?').json.state, 'stalled')
+  assert.equal(box.run('release', 'modal', 'modal-ux').status, 0)
+  const state = box.herdrState()
+  assert.equal(state.agents.stranger.keys, undefined)
+  assert.equal(state.agents.stranger.screen, '❯ \n')
+  assert.equal(calls(state, 'agent', 'prompt').some(c => c.includes('/exit')), false)
+  assert.deepEqual(calls(state, 'pane', 'close'), [['pane', 'close', ux.paneId]])
+  assert.ok(state.panes['w7:p7'])
 })
 
 test('release types /exit, closes only that pane, and moves the teammate to released', () => {
@@ -379,6 +423,22 @@ test('release in workspace layout closes only the pane of a teammate that was mo
   assert.equal(calls(state, 'tab', 'close').length, 0)
   assert.equal(state.panes[ux.paneId], undefined)
   assert.ok(state.panes[pm.paneId], 'the tab it was moved into keeps its other pane')
+})
+
+test('release follows a teammate whose pane moved to another workspace', () => {
+  const box = sandbox()
+  const { pm, ux } = spawnTwo(box, 'workspace')
+  box.patchState(s => {
+    movePane(s, ux.paneId, 'w7:p1')
+    s.agents['modal-ux'].name = null
+  })
+  assert.equal(box.run('release', 'modal', 'modal-ux').status, 0)
+  const state = box.herdrState()
+  assert.deepEqual(calls(state, 'agent', 'prompt').at(-1), ['agent', 'prompt', 'w7:p1', '/exit'])
+  assert.deepEqual(calls(state, 'pane', 'close'), [['pane', 'close', 'w7:p1']])
+  assert.equal(calls(state, 'tab', 'close').length, 0, 'the tab it was given is not its tab any more')
+  assert.equal(state.panes['w7:p1'], undefined)
+  assert.ok(state.panes[pm.paneId])
 })
 
 test('close releases everyone, closes the tab it created, and leaves the lead pane alone', () => {

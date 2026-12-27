@@ -125,27 +125,38 @@ export function init({ team, lead, leadSessionId, layout = 'auto', defaultLayout
   })
 }
 
-// The live herdr agent that is a teammate, or undefined when its session is gone. herdr's agent name
-// is an alias it clears when the agent exits or is replaced, and when a start gives up waiting, while
-// the pane recorded at spawn keeps hosting the session, so the pane is matched first. The name covers
-// a pane moved to another workspace, which changes its id and keeps the name. A row without a name,
-// like the lead's own pane, can only ever match by pane.
+// The live herdr agent that is a teammate, or undefined when its session is gone. A teammate is the
+// agent in the pane it was spawned in. herdr's agent name is no handle on it: herdr clears that alias
+// when the agent exits or is replaced, and when a start gives up waiting, while the pane keeps hosting
+// the session, and an agent elsewhere may hold the same name. A pane moved to another workspace gets
+// a new id that agent commands need, and `pane get` on the recorded id is what gives it. A teammate
+// whose start herdr refused has no session, whatever holds its pane.
 export function locate(entry, agents = herdr.agentList()) {
-  return agents.find(a => a.pane_id === entry.paneId) ?? agents.find(a => a.name === entry.name)
+  if (entry.kickoff === 'refused') return undefined
+  const hosted = agents.find(a => a.pane_id === entry.paneId)
+  if (hosted) return hosted
+  const now = herdr.paneNow(entry.paneId)?.pane_id
+  return now && now !== entry.paneId ? agents.find(a => a.pane_id === now) : undefined
 }
 
-// What to hand herdr's agent commands for a teammate: the pane hosting it. A name the manifest does
-// not hold, or a teammate that is not live, is passed as given so herdr's own error names it.
+// What to hand herdr's agent commands for a teammate: the pane hosting it, or the pane it was spawned
+// in when it is not live, so the command fails there instead of reaching an agent that holds its name.
+// A name the manifest does not hold is passed as given. A teammate whose start herdr refused has
+// nothing to reach, and its pane may hold somebody else's agent.
 export function target(team, name) {
   const entry = manifest.findTeammate(manifest.load(team), name)
-  return (entry && locate(entry)?.pane_id) || name
+  if (!entry) return name
+  if (entry.kickoff === 'refused') {
+    throw new CliError('not_started', `${name} never started: herdr refused the launch in pane ${entry.paneId}`, { hint: `Run roundup release ${team} ${name}, then spawn it again.` })
+  }
+  return locate(entry)?.pane_id ?? entry.paneId
 }
 
 export function status(team) {
   const m = manifest.load(team)
   const agents = m.status === 'open' ? herdr.agentList() : []
   const teammates = m.teammates.map(t => {
-    const live = locate(t, agents)
+    const live = m.status === 'open' ? locate(t, agents) : undefined
     return { ...t, paneId: live?.pane_id ?? t.paneId, state: live?.agent_status ?? 'gone' }
   })
   return {
@@ -168,7 +179,8 @@ export async function release(team, name) {
   if (!entry) throw new CliError('no_teammate', `no teammate '${name}' in team '${team}'`)
   // A typed /exit lets the session flush its transcript; closing the pane is what actually ends it.
   const live = locate(entry)
-  const paneId = live?.pane_id ?? entry.paneId
+  const pane = live ?? herdr.paneNow(entry.paneId)
+  const paneId = pane?.pane_id ?? entry.paneId
   if (live) {
     herdr.json(['agent', 'prompt', paneId, '/exit'], { allowError: true })
     for (let i = 0; i < 10; i++) {
@@ -177,7 +189,7 @@ export async function release(team, name) {
     }
   }
   // The teammate's own tab goes with it unless its pane was moved out, into a tab the team did not create.
-  const ownTab = m.layout === 'workspace' && entry.tabId && (live?.tab_id ?? entry.tabId) === entry.tabId
+  const ownTab = m.layout === 'workspace' && entry.tabId && (pane?.tab_id ?? entry.tabId) === entry.tabId
   const closed = ownTab ? herdr.json(['tab', 'close', entry.tabId], { allowError: true }) : undefined
   if (!closed || closed.error) herdr.json(['pane', 'close', paneId], { allowError: true })
   manifest.update(team, current => {

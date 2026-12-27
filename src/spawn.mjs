@@ -191,7 +191,14 @@ export async function spawn({ team, name, role, kind = 'advisor', brief, agent, 
   // came, which is the normal answer for a teammate already working on the mod's kickoff. Any other
   // error means the launch was refused, and whatever sits in the pane is not this teammate.
   const refusal = started.error && started.error.code !== 'agent_not_ready' && started.error.code !== 'timeout'
-  if (refusal) throw fail(started.error.code ?? 'not_started', `${name} did not start in pane ${paneId}: ${started.error.message ?? 'herdr refused the start'}`, fixHint)
+  if (refusal) {
+    // Marked, so an agent that holds the pane is never taken for this teammate.
+    manifest.update(team, current => {
+      const t = manifest.findTeammate(current, name)
+      if (t) t.kickoff = 'refused'
+    })
+    throw fail(started.error.code ?? 'not_started', `${name} did not start in pane ${paneId}: ${started.error.message ?? 'herdr refused the start'}`, fixHint)
+  }
 
   // The folder-trust dialog is answered once, and only when asked to; any other dialog is the person's.
   let answered = false

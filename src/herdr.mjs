@@ -88,6 +88,10 @@ export function agentState(target) {
 
 export const readVisible = target => text(['agent', 'read', target, '--source', 'visible'], { allowError: true })
 
+// The pane as herdr knows it now, or undefined when it is gone. A pane moved to another workspace
+// gets a new id, and herdr keeps answering here for the old one, with the new one.
+export const paneNow = paneId => json(['pane', 'get', paneId], { allowError: true }).result?.pane
+
 export const readPane = paneId => text(['pane', 'read', paneId, '--source', 'visible'], { allowError: true })
 
 export function focusedWorkspace() {

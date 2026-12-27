@@ -89,7 +89,7 @@ sequenceDiagram
   R-->>S: { name, paneId, tabId, kickoff: working | mod | stalled | skipped }
 ```
 
-After `agent start`, every herdr call for a teammate targets its pane id (`id` above). herdr's agent name is an alias it clears when the agent exits or is replaced and when a start times out, while the pane keeps hosting the session, so `roundup status`, `read`, `wait`, `prompt`, `keys`, `release`, and the pane's focus button find a teammate by the pane recorded in the manifest and fall back to the name only for a pane moved to another workspace.
+After `agent start`, every herdr call for a teammate targets its pane id (`id` above). herdr's agent name is an alias it clears when the agent exits or is replaced and when a start times out, while the pane keeps hosting the session, so `roundup status`, `read`, `wait`, `prompt`, `keys`, `release`, and the pane's focus button find a teammate by the pane recorded in the manifest and never by name. A pane moved to another workspace gets a new id, which `herdr pane get` on the recorded id still answers with, so a moved teammate is followed there.
 
 ## Layout decision
 
