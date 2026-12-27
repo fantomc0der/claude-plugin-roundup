@@ -33,49 +33,69 @@ export function systemPrompt({ name, team, lead, role, kind, brief, shared }) {
 export const kickoffText = ({ brief, lead }) =>
   `Read your briefing at ${brief} and begin. Your lead is the session named ${lead}; report to it with SendMessage when you have something worth saying, and reply to teammates at the from address of their messages.`
 
-// herdr reports idle as soon as the screen settles, a few seconds before Claude's
-// input box accepts text, and text typed in that gap is dropped silently. Ready
-// means idle or done AND the prompt box visible. A dialog that was just answered
-// still reads as blocked for a moment, so only a persistent block fails.
-export async function readyWait(name, ticks = 90) {
+// How long `herdr agent start` may wait for an idle prompt. A teammate the mod kicks off goes straight
+// to working and shows none until its first turn ends, so the wait is short and the pane is watched
+// from here afterwards.
+const START_TICKS = 10
+
+// How long a start that timed out may still take to show an agent in the pane at all.
+const DETECT_TICKS = 20
+
+// Watches a freshly started session until it is `ready` for typed input, already `working`, stuck on
+// a dialog (`blocked`), `gone`, or out of time (`timeout`). herdr reports idle as soon as the screen
+// settles, a few seconds before Claude's input box accepts text, and text typed in that gap is dropped
+// silently, so ready means idle or done AND the prompt box visible. Working is what the mod's kickoff
+// looks like: the session is up and on a prompt. A dialog that was just answered still reads as
+// blocked for a moment, so a block counts once it has lasted `patience` ticks. A pane herdr has not
+// found an agent in yet reads as gone, which only ends the wait once the agent was `seen`.
+export async function settle(target, { ticks = 90, patience = 12, seen = true } = {}) {
   let blockedFor = 0
   for (let i = 0; i < ticks; i++) {
-    const state = herdr.agentState(name)
-    if (state === 'idle' || state === 'done') {
-      if (herdr.readVisible(name).includes(PROMPT_BOX)) {
-        await sleep(1)
-        return true
-      }
-      blockedFor = 0
-    } else if (state === 'blocked') {
-      blockedFor += 1
-      if (blockedFor >= 12) return false
-    } else if (state === 'gone') {
-      return false
+    const state = herdr.agentState(target)
+    if (state === 'gone') {
+      if (seen || i >= DETECT_TICKS) return 'gone'
     } else {
-      blockedFor = 0
+      seen = true
+      if (state === 'working') return 'working'
+      if (state === 'blocked') {
+        blockedFor += 1
+        if (blockedFor >= patience) return 'blocked'
+      } else {
+        blockedFor = 0
+        if ((state === 'idle' || state === 'done') && herdr.readVisible(target).includes(PROMPT_BOX)) {
+          await sleep(1)
+          return 'ready'
+        }
+      }
     }
     await sleep(1)
   }
-  return false
+  return 'timeout'
 }
 
 // Submit a typed prompt and confirm the agent started on it. On a stall, check
 // whether the text is sitting in the input box (then press enter), otherwise
 // resend once. A second stall is reported, never retried again, because a timeout
 // does not prove the text was never delivered.
-export async function typedPrompt(name, text) {
-  const first = herdr.json(['agent', 'prompt', name, text, '--wait', '--until', 'working', '--until', 'blocked', '--timeout', ticksToMs(20)], { allowError: true })
+export async function typedPrompt(target, text) {
+  const first = herdr.json(['agent', 'prompt', target, text, '--wait', '--until', 'working', '--until', 'blocked', '--timeout', ticksToMs(20)], { allowError: true })
   if (!first.error) return first.result?.agent?.agent_status ?? 'working'
-  if (herdr.readVisible(name).includes(text.slice(0, 40))) {
-    herdr.json(['agent', 'send-keys', name, 'enter'], { allowError: true })
+  if (herdr.readVisible(target).includes(text.slice(0, 40))) {
+    herdr.json(['agent', 'send-keys', target, 'enter'], { allowError: true })
   } else {
     await sleep(3)
-    herdr.json(['agent', 'prompt', name, text], { allowError: true })
+    herdr.json(['agent', 'prompt', target, text], { allowError: true })
   }
-  const second = herdr.json(['agent', 'wait', name, '--until', 'working', '--until', 'blocked', '--timeout', ticksToMs(15)], { allowError: true })
+  const second = herdr.json(['agent', 'wait', target, '--until', 'working', '--until', 'blocked', '--timeout', ticksToMs(15)], { allowError: true })
   if (!second.error) return second.result?.agent?.agent_status ?? 'working'
   return 'stalled'
+}
+
+// herdr clears the name of an agent whose start it gave up waiting on. The CLI reaches a teammate by
+// its pane either way; the name is put back for the person, who targets the session by it.
+function restoreName(paneId, name) {
+  const agent = herdr.json(['agent', 'get', paneId], { allowError: true }).result?.agent
+  if (agent && agent.name !== name) herdr.json(['agent', 'rename', paneId, name], { allowError: true })
 }
 
 const tail = (screen, lines = 25) =>
@@ -158,26 +178,54 @@ export async function spawn({ team, name, role, kind = 'advisor', brief, agent, 
   if (permissionMode) claudeArgs.push('--permission-mode', permissionMode)
   claudeArgs.push(...extra)
 
-  const started = herdr.json(['agent', 'start', name, '--kind', 'claude', '--pane', paneId, '--timeout', ticksToMs(120), '--', ...claudeArgs], { allowError: true, timeoutMs: 125 * 1000 })
-  if (started.error) {
-    const screen = herdr.readVisible(name) || herdr.readPane(paneId)
-    if (started.error.code === 'agent_not_ready' && TRUST_DIALOG.test(screen) && autoTrust) {
-      herdr.json(['agent', 'send-keys', name, 'down', 'enter'], { allowError: true })
-    } else {
-      throw new CliError(started.error.code ?? 'agent_not_ready', `${name} started but did not reach idle; pane ${paneId} shows a dialog`, {
-        exitCode: 3,
-        hint: `Inspect with roundup read ${team} ${name} --visible, answer with roundup keys ${team} ${name} <keys>, or roundup release ${team} ${name}.`,
-        data: { paneId, screen: tail(screen) },
-      })
-    }
+  // From here on the session is reached by its pane: herdr's name for it does not survive every start.
+  const started = herdr.json(['agent', 'start', name, '--kind', 'claude', '--pane', paneId, '--timeout', ticksToMs(START_TICKS), '--', ...claudeArgs], {
+    allowError: true,
+    timeoutMs: Number(ticksToMs(START_TICKS)) + 15_000,
+  })
+  const screen = () => herdr.readVisible(paneId) || herdr.readPane(paneId)
+  const fail = (code, message, hint, shown = screen()) => new CliError(code, message, { exitCode: 3, hint, data: { paneId, screen: tail(shown) } })
+  const fixHint = `It is recorded in the manifest; fix pane ${paneId} by hand or run roundup release ${team} ${name}.`
+
+  // herdr answers `agent_not_ready` the moment it sees a dialog, and `timeout` when no idle prompt
+  // came, which is the normal answer for a teammate already working on the mod's kickoff. Any other
+  // error means the launch was refused, and whatever sits in the pane is not this teammate.
+  const refusal = started.error && started.error.code !== 'agent_not_ready' && started.error.code !== 'timeout'
+  if (refusal) {
+    // Marked, so an agent that holds the pane is never taken for this teammate.
+    manifest.update(team, current => {
+      const t = manifest.findTeammate(current, name)
+      if (t) t.kickoff = 'refused'
+    })
+    throw fail(started.error.code ?? 'not_started', `${name} did not start in pane ${paneId}: ${started.error.message ?? 'herdr refused the start'}`, `Run roundup release ${team} ${name}, then spawn it again.`)
   }
 
-  if (!(await readyWait(name, 90))) {
-    throw new CliError('not_ready', `${name} started but never showed a ready prompt box`, {
-      exitCode: 3,
-      hint: `It is recorded in the manifest; fix pane ${paneId} by hand or run roundup release ${team} ${name}.`,
-      data: { paneId, screen: tail(herdr.readVisible(name)) },
-    })
+  // The folder-trust dialog is answered once, and only when asked to; any other dialog is the person's.
+  let answered = false
+  const dialog = () => {
+    const shown = screen()
+    if (autoTrust && !answered && TRUST_DIALOG.test(shown)) {
+      answered = true
+      herdr.json(['agent', 'send-keys', paneId, 'down', 'enter'], { allowError: true })
+      return
+    }
+    throw fail('agent_not_ready', `${name} started but pane ${paneId} is waiting on a dialog`, `Inspect with roundup read ${team} ${name} --visible, answer with roundup keys ${team} ${name} <keys>, or roundup release ${team} ${name}.`, shown)
+  }
+
+  // A timeout can come back before herdr found the agent in the pane; every other answer saw it.
+  // However the wait ends, a session that is in the pane leaves it with its name.
+  try {
+    if (started.error?.code === 'agent_not_ready') dialog()
+    let state = await settle(paneId, { patience: answered ? 12 : 2, seen: started.error?.code !== 'timeout' })
+    if (state === 'blocked') {
+      dialog()
+      state = await settle(paneId)
+      if (state === 'blocked') dialog()
+    }
+    if (state === 'gone') throw fail('not_started', `${name} did not start in pane ${paneId}${started.error?.message ? `: ${started.error.message}` : ''}`, fixHint)
+    if (state === 'timeout') throw fail('not_ready', `${name} started but never showed a ready prompt box`, fixHint)
+  } finally {
+    restoreName(paneId, name)
   }
 
   // The mod, when loaded in the teammate, submits the brief itself with the user's
@@ -190,7 +238,7 @@ export async function spawn({ team, name, role, kind = 'advisor', brief, agent, 
       if (current?.kickoff === 'mod') kick = 'mod'
       else await sleep(1)
     }
-    if (kick === null) kick = await typedPrompt(name, kickoffText({ brief: briefPath, lead: m.lead }))
+    if (kick === null) kick = await typedPrompt(paneId, kickoffText({ brief: briefPath, lead: m.lead }))
   }
   manifest.update(team, current => {
     const t = manifest.findTeammate(current, name)

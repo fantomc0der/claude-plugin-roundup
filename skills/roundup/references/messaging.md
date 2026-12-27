@@ -4,7 +4,7 @@ Source: Claude Code docs for cross-session messaging and agent teams, confirmed 
 
 ## Addressing
 
-- A session answers to the name set with `claude --name <name>` or `/rename`. `roundup spawn` passes `--name`, so the herdr agent name and the Claude session name are the same string.
+- A session answers to the name set with `claude --name <name>` or `/rename`. `roundup spawn` passes `--name`, so the herdr agent name and the Claude session name start out as the same string. herdr may drop its copy while the session lives on; messaging goes by the Claude session name, which does not change.
 - `ListAgents` lists reachable sessions and, on its first line, **this session's own name**. Teammates need that name as their reply target; the brief and the system prompt carry it.
 - `SendMessage` with `to: <name>` delivers when exactly one live session answers to it. If two do, the listing shows a `[ref]` to append. Prefixing teammate names with the team slug avoids this.
 - Replies arrive as `<cross-session-message from="..." from-name="<name>">`. Reply to the `from` address (teammates are told this in their system prompt).

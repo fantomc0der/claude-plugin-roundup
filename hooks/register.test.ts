@@ -405,6 +405,41 @@ describe('lead', () => {
     await ui.unmount()
   })
 
+  test('the focus button targets the pane status reports, which outlives the herdr name', async ($, on) => {
+    mock.env(on, {})
+    const clock = mock.clock(on)
+    const w = world(on, { manifest: undefined, process: statusProcess })
+    await start($)
+    await run($, 'use modal')
+    await clock.settle()
+    const ui = await mountPane($, 80)
+    await ui.press({ key: 'focus:modal-engineer' })
+    await clock.settle()
+    expect(w.ran.find(a => a.includes('focus'))).toEqual(['herdr', 'agent', 'focus', 'w1:p3'])
+    await ui.unmount()
+  })
+
+  test('the pane and the status line follow a teammate from gone back to working on the next poll', async ($, on) => {
+    mock.env(on, {})
+    const clock = mock.clock(on)
+    let state = 'gone'
+    const process: ProcessAnswer = argv => ({ exitCode: 0, stderr: '', stdout: argv.includes('status') ? JSON.stringify({ ...STATUS, teammates: [{ ...STATUS.teammates[0], state }] }) : '{}' })
+    const w = world(on, { manifest: undefined, process })
+    await start($)
+    await run($, 'use modal')
+    await clock.settle()
+    const ui = await mountPane($, 80)
+    expect(await ui.find({ type: 'Text', text: /session ended/ })).toBeDefined()
+    expect(w.status.at(-1)).toContain('modal-ux gone')
+    state = 'working'
+    await clock.advance(5_000)
+    await clock.settle()
+    expect(await ui.find({ type: 'Text', text: /^working$/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /session ended/ })).toBeUndefined()
+    expect(w.status.at(-1)).toContain('modal-ux working')
+    await ui.unmount()
+  })
+
   test('the pane stacks a row instead of cutting a name short', async ($, on) => {
     mock.env(on, {})
     const clock = mock.clock(on)

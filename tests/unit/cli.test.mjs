@@ -71,6 +71,15 @@ test('init refuses a second open team with the same slug and a bad slug', () => 
   assert.equal(box.run('init', 'Modal', '--lead', 'l').error.code, 'bad_team')
 })
 
+// What herdr does to a pane moved to another workspace: a new id, and the old one answered by `pane get` alone.
+function movePane(s, from, to) {
+  const [workspace_id] = to.split(':')
+  s.panes[to] = { ...s.panes[from], pane_id: to, workspace_id, tab_id: `${workspace_id}:t1` }
+  delete s.panes[from]
+  s.moved = { ...s.moved, [from]: to }
+  for (const a of Object.values(s.agents)) if (a.pane_id === from) a.pane_id = to
+}
+
 function spawnTwo(box, layout = 'tab') {
   const init = box.run('init', 'modal', '--lead', 'lead-1', '--layout', layout, '--size', '2')
   assert.equal(init.status, 0, init.stderr)
@@ -178,22 +187,118 @@ test('kickoff resends once when the text was lost, and reports stalled after tha
   assert.equal(r.json.kickoff, 'stalled')
 })
 
+// Stands in for the mod: a manifest writer that stamps kickoff=mod the moment the teammate's entry exists.
+// The CLI waits five ticks for the mod; a slow tick keeps that window wider than the watcher's startup.
+function modStamps(box, name) {
+  box.env.ROUNDUP_TICK_MS = '60'
+  return spawn(process.execPath, ['-e', `
+    const fs = require('fs'); const [p, name] = process.argv.slice(1);
+    const t = setInterval(() => { try { const m = JSON.parse(fs.readFileSync(p, 'utf8')); const e = m.teammates.find(x => x.name === name);
+      if (e && e.kickoff === 'pending') { e.kickoff = 'mod'; fs.writeFileSync(p, JSON.stringify(m)); clearInterval(t) } } catch {} }, 2)
+    setTimeout(() => process.exit(0), 3000)
+  `, join(box.dir, 'teams', 'modal', 'manifest.json'), name])
+}
+
 test('spawn defers to a mod that already kicked off', () => {
   const box = sandbox()
   box.run('init', 'modal', '--lead', 'l', '--layout', 'tab')
-  // Simulate the mod: a manifest writer that stamps kickoff=mod the moment the entry exists.
-  const watcher = spawn(process.execPath, ['-e', `
-    const fs = require('fs'); const p = process.argv[1];
-    const t = setInterval(() => { try { const m = JSON.parse(fs.readFileSync(p, 'utf8')); const e = m.teammates.find(x => x.name === 'modal-pm');
-      if (e && e.kickoff === 'pending') { e.kickoff = 'mod'; fs.writeFileSync(p, JSON.stringify(m)); clearInterval(t) } } catch {} }, 2)
-    setTimeout(() => process.exit(0), 3000)
-  `, join(box.dir, 'teams', 'modal', 'manifest.json')])
-  // The CLI waits five ticks for the mod; a slow tick keeps that window wider than the watcher's startup.
-  box.env.ROUNDUP_TICK_MS = '60'
+  const watcher = modStamps(box, 'modal-pm')
   const r = box.run('spawn', 'modal', 'modal-pm', '--role', 'PM', '--brief', box.brief('modal-pm'))
   watcher.kill()
   assert.equal(r.json.kickoff, 'mod')
   assert.equal(box.herdrState().agents['modal-pm'].prompts, undefined)
+})
+
+test('spawn takes a teammate the mod set to work before the start wait ran out, and gives it its herdr name back', () => {
+  const box = sandbox({ state: { startBehavior: { 'modal-pm': 'timeout' } } })
+  box.run('init', 'modal', '--lead', 'l', '--layout', 'tab')
+  const watcher = modStamps(box, 'modal-pm')
+  const r = box.run('spawn', 'modal', 'modal-pm', '--role', 'PM', '--brief', box.brief('modal-pm'))
+  watcher.kill()
+  assert.equal(r.status, 0, r.stderr)
+  assert.equal(r.json.kickoff, 'mod')
+  const state = box.herdrState()
+  assert.equal(state.agents['modal-pm'].prompts, undefined)
+  assert.deepEqual(calls(state, 'agent', 'rename'), [['agent', 'rename', r.json.paneId, 'modal-pm']])
+  assert.equal(state.agents['modal-pm'].name, 'modal-pm')
+  assert.equal(box.run('status', 'modal').json.teammates[0].state, 'working')
+})
+
+test('a start that timed out without the mod gets its kickoff typed at the pane, and a clean start is not renamed', () => {
+  const box = sandbox({ state: { startBehavior: { 'modal-pm': 'timeout' } } })
+  box.run('init', 'modal', '--lead', 'l', '--layout', 'tab')
+  const pm = box.run('spawn', 'modal', 'modal-pm', '--role', 'PM', '--brief', box.brief('modal-pm'))
+  assert.equal(pm.status, 0, pm.stderr)
+  assert.equal(pm.json.kickoff, 'working')
+  const ux = box.run('spawn', 'modal', 'modal-ux', '--role', 'UX', '--brief', box.brief('modal-ux'))
+  assert.equal(ux.status, 0, ux.stderr)
+  const state = box.herdrState()
+  const [typed] = calls(state, 'agent', 'prompt')
+  assert.equal(typed[2], pm.json.paneId)
+  assert.ok(typed[3].startsWith('Read your briefing at'))
+  assert.deepEqual(calls(state, 'agent', 'rename').map(c => c[3]), ['modal-pm'])
+})
+
+test('a trust dialog that shows up after the start wait is answered only with --auto-trust', () => {
+  const box = sandbox({ state: { startBehavior: { 'modal-pm': 'timeout-trust', 'modal-ux': 'timeout-trust' } } })
+  box.run('init', 'modal', '--lead', 'l', '--layout', 'tab')
+  const pm = box.run('spawn', 'modal', 'modal-pm', '--role', 'PM', '--brief', box.brief('modal-pm'), '--auto-trust')
+  assert.equal(pm.status, 0, pm.stderr)
+  assert.equal(pm.json.kickoff, 'working')
+  assert.deepEqual(box.herdrState().agents['modal-pm'].keys, [['down', 'enter']])
+  assert.equal(box.herdrState().agents['modal-pm'].name, 'modal-pm')
+  const ux = box.run('spawn', 'modal', 'modal-ux', '--role', 'UX')
+  assert.equal(ux.status, 3)
+  assert.equal(ux.error.code, 'agent_not_ready')
+  assert.match(ux.error.data.screen, /trust/)
+  assert.equal(box.herdrState().agents['modal-ux'].keys, undefined)
+  assert.equal(box.herdrState().agents['modal-ux'].name, 'modal-ux', 'a session left waiting on its dialog still gets its name back')
+})
+
+test('a dialog that outlasts its answer is reported, not answered twice', () => {
+  const box = sandbox({ state: { startBehavior: { 'modal-pm': 'trust-stuck', 'modal-ux': 'timeout-trust-stuck' } } })
+  box.run('init', 'modal', '--lead', 'l', '--layout', 'tab')
+  for (const name of ['modal-pm', 'modal-ux']) {
+    const r = box.run('spawn', 'modal', name, '--role', 'x', '--auto-trust')
+    assert.equal(r.status, 3)
+    assert.equal(r.error.code, 'agent_not_ready')
+    assert.match(r.error.data.screen, /trust/)
+    assert.deepEqual(box.herdrState().agents[name].keys, [['down', 'enter']])
+  }
+})
+
+test('spawn reports a session that never appeared and keeps the teammate for cleanup', () => {
+  const box = sandbox({ state: { startBehavior: { 'modal-pm': 'absent' } } })
+  box.run('init', 'modal', '--lead', 'l', '--layout', 'tab')
+  const r = box.run('spawn', 'modal', 'modal-pm', '--role', 'PM')
+  assert.equal(r.status, 3)
+  assert.equal(r.error.code, 'not_started')
+  assert.match(r.error.message, /timed out waiting for agent startup/)
+  assert.equal(box.manifest('modal').teammates[0].name, 'modal-pm')
+  assert.equal(box.run('status', 'modal').json.teammates[0].state, 'gone')
+  assert.equal(box.run('release', 'modal', 'modal-pm').status, 0)
+})
+
+test('a start herdr refuses never adopts the agent already sitting in the pane', () => {
+  const box = sandbox()
+  const init = box.run('init', 'modal', '--lead', 'l', '--layout', 'tab').json
+  box.patchState(s => {
+    s.agents.squatter = { status: 'idle', pane_id: init.herdr.rootPaneId, screen: '❯ \n' }
+  })
+  const r = box.run('spawn', 'modal', 'modal-pm', '--role', 'PM', '--brief', box.brief('modal-pm'))
+  assert.equal(r.status, 3)
+  assert.equal(r.error.code, 'agent_pane_busy')
+  assert.match(r.error.hint, /roundup release modal modal-pm, then spawn it again/)
+  const state = box.herdrState()
+  assert.equal(calls(state, 'agent', 'rename').length, 0)
+  assert.equal(calls(state, 'agent', 'prompt').length, 0)
+  assert.equal(state.agents.squatter.name, undefined)
+  assert.equal(box.manifest('modal').teammates[0].kickoff, 'refused')
+  assert.equal(box.run('status', 'modal').json.teammates[0].state, 'gone', 'the agent holding the pane is not the teammate')
+  assert.equal(box.run('keys', 'modal', 'modal-pm', 'esc').status, 1)
+  assert.equal(box.run('release', 'modal', 'modal-pm').status, 0)
+  assert.equal(calls(box.herdrState(), 'agent', 'prompt').length, 0)
+  assert.equal(box.herdrState().calls.some(c => c[0] === 'agent' && c[1] === 'send-keys'), false)
 })
 
 test('spawn rejects bad names, duplicate names, unknown kinds, and closed teams', () => {
@@ -218,6 +323,66 @@ test('status joins the manifest with live herdr state and marks dead sessions go
   assert.equal(r.teammates.find(t => t.name === 'modal-ux').state, 'gone')
 })
 
+test('status finds a teammate herdr dropped the name of by its pane, whoever holds the name now', () => {
+  const box = sandbox({ state: { crlf: true } })
+  const { ux } = spawnTwo(box)
+  box.patchState(s => {
+    s.agents['modal-ux'].name = null
+    s.agents['modal-ux'].status = 'idle'
+  })
+  const nameless = box.run('status', 'modal').json.teammates.find(t => t.name === 'modal-ux')
+  assert.equal(nameless.state, 'idle')
+  assert.equal(nameless.paneId, ux.paneId)
+  box.patchState(s => {
+    s.agents.imposter = { name: 'modal-ux', status: 'blocked', pane_id: 'w7:p7' }
+  })
+  const contested = box.run('status', 'modal').json.teammates.find(t => t.name === 'modal-ux')
+  assert.equal(contested.state, 'idle')
+  assert.equal(contested.paneId, ux.paneId)
+})
+
+test('status and commands follow a teammate whose pane moved to another workspace, with or without its name', () => {
+  const box = sandbox()
+  const { ux } = spawnTwo(box)
+  box.patchState(s => {
+    movePane(s, ux.paneId, 'w7:p1')
+    s.agents['modal-ux'].name = null
+    s.agents['modal-ux'].status = 'done'
+  })
+  const moved = box.run('status', 'modal').json.teammates.find(t => t.name === 'modal-ux')
+  assert.equal(moved.state, 'done')
+  assert.equal(moved.paneId, 'w7:p1')
+  assert.equal(box.manifest('modal').teammates.find(t => t.name === 'modal-ux').paneId, ux.paneId, 'the manifest keeps the pane the teammate was spawned in')
+  assert.deepEqual(box.run('keys', 'modal', 'modal-ux', 'esc').json.sent, ['esc'])
+  assert.equal(calls(box.herdrState(), 'agent', 'send-keys').at(-1)[2], 'w7:p1')
+})
+
+test('an agent elsewhere that holds the name of an ended teammate is never taken for it', () => {
+  const box = sandbox()
+  const { ux } = spawnTwo(box)
+  box.patchState(s => {
+    delete s.agents['modal-ux']
+    s.panes['w7:p7'] = { ...s.panes[ux.paneId], pane_id: 'w7:p7', workspace_id: 'w7', tab_id: 'w7:t7' }
+    s.agents.stranger = { name: 'modal-ux', status: 'working', pane_id: 'w7:p7', screen: '❯ \n' }
+  })
+  const ended = box.run('status', 'modal').json.teammates.find(t => t.name === 'modal-ux')
+  assert.equal(ended.state, 'gone')
+  assert.equal(ended.paneId, ux.paneId)
+  assert.equal(box.run('keys', 'modal', 'modal-ux', 'esc').error.code, 'agent_not_found')
+  // Nor once the teammate's own pane is closed, which leaves the name as the only thing in common.
+  box.patchState(s => delete s.panes[ux.paneId])
+  assert.equal(box.run('status', 'modal').json.teammates.find(t => t.name === 'modal-ux').state, 'gone')
+  assert.equal(box.run('keys', 'modal', 'modal-ux', 'esc').error.code, 'agent_not_found')
+  assert.equal(box.run('prompt', 'modal', 'modal-ux', 'Are you there?').json.state, 'stalled')
+  assert.equal(box.run('release', 'modal', 'modal-ux').status, 0)
+  const state = box.herdrState()
+  assert.equal(state.agents.stranger.keys, undefined)
+  assert.equal(state.agents.stranger.screen, '❯ \n')
+  assert.equal(calls(state, 'agent', 'prompt').some(c => c.includes('/exit')), false)
+  assert.deepEqual(calls(state, 'pane', 'close'), [['pane', 'close', ux.paneId]])
+  assert.ok(state.panes['w7:p7'])
+})
+
 test('release types /exit, closes only that pane, and moves the teammate to released', () => {
   const box = sandbox()
   const { pm, ux } = spawnTwo(box)
@@ -230,6 +395,51 @@ test('release types /exit, closes only that pane, and moves the teammate to rele
   assert.equal(state.panes[ux.paneId], undefined)
   assert.equal(calls(state, 'pane', 'close').length, 1)
   assert.equal(box.run('release', 'modal', 'modal-ux').error.code, 'no_teammate')
+})
+
+test('release reaches a teammate herdr has no name for: /exit at its pane, then the pane closes', () => {
+  const box = sandbox()
+  const { pm, ux } = spawnTwo(box)
+  box.patchState(s => {
+    s.agents['modal-ux'].name = null
+  })
+  const r = box.run('release', 'modal', 'modal-ux')
+  assert.equal(r.status, 0, r.stderr)
+  assert.deepEqual(r.json.released, ['modal-ux'])
+  const state = box.herdrState()
+  assert.deepEqual(calls(state, 'agent', 'prompt').at(-1), ['agent', 'prompt', ux.paneId, '/exit'])
+  assert.equal(state.panes[ux.paneId], undefined)
+  assert.ok(state.panes[pm.paneId])
+  assert.deepEqual(Object.keys(state.agents), ['modal-pm'])
+})
+
+test('release in workspace layout closes only the pane of a teammate that was moved into another tab', () => {
+  const box = sandbox()
+  const { pm, ux } = spawnTwo(box, 'workspace')
+  box.patchState(s => {
+    s.panes[ux.paneId].tab_id = pm.tabId
+  })
+  assert.equal(box.run('release', 'modal', 'modal-ux').status, 0)
+  const state = box.herdrState()
+  assert.equal(calls(state, 'tab', 'close').length, 0)
+  assert.equal(state.panes[ux.paneId], undefined)
+  assert.ok(state.panes[pm.paneId], 'the tab it was moved into keeps its other pane')
+})
+
+test('release follows a teammate whose pane moved to another workspace', () => {
+  const box = sandbox()
+  const { pm, ux } = spawnTwo(box, 'workspace')
+  box.patchState(s => {
+    movePane(s, ux.paneId, 'w7:p1')
+    s.agents['modal-ux'].name = null
+  })
+  assert.equal(box.run('release', 'modal', 'modal-ux').status, 0)
+  const state = box.herdrState()
+  assert.deepEqual(calls(state, 'agent', 'prompt').at(-1), ['agent', 'prompt', 'w7:p1', '/exit'])
+  assert.deepEqual(calls(state, 'pane', 'close'), [['pane', 'close', 'w7:p1']])
+  assert.equal(calls(state, 'tab', 'close').length, 0, 'the tab it was given is not its tab any more')
+  assert.equal(state.panes['w7:p1'], undefined)
+  assert.ok(state.panes[pm.paneId])
 })
 
 test('close releases everyone, closes the tab it created, and leaves the lead pane alone', () => {
@@ -276,6 +486,26 @@ test('list, dir, relead, keys, wait, and prompt', () => {
   assert.equal(box.run('wait', 'modal', 'modal-pm', '--until', 'working', '--timeout', '100').json.state, 'working')
   assert.equal(box.run('prompt', 'modal', 'modal-pm', 'Send me your position').json.state, 'working')
   assert.equal(box.run('read', 'modal', 'modal-pm', '--visible').stdout.includes('Send me your position'), true)
+})
+
+test('keys, wait, prompt, and read reach a teammate herdr has no name for', () => {
+  const box = sandbox()
+  const { pm } = spawnTwo(box)
+  box.patchState(s => {
+    s.agents['modal-pm'].name = null
+  })
+  assert.deepEqual(box.run('keys', 'modal', 'modal-pm', 'esc').json, { name: 'modal-pm', sent: ['esc'], state: 'working' })
+  assert.equal(box.run('wait', 'modal', 'modal-pm', '--until', 'working', '--timeout', '100').json.state, 'working')
+  assert.equal(box.run('prompt', 'modal', 'modal-pm', 'Send me your position').json.state, 'working')
+  assert.ok(box.run('read', 'modal', 'modal-pm', '--visible').stdout.includes('Send me your position'))
+  assert.ok(box.run('read', 'modal', 'modal-pm').stdout.includes('Send me your position'))
+  const state = box.herdrState()
+  for (const sub of ['send-keys', 'wait', 'read']) assert.equal(calls(state, 'agent', sub).at(-1)[2], pm.paneId, sub)
+  // A name the manifest does not hold goes to herdr as given, and herdr's own error names it.
+  const stranger = box.run('keys', 'modal', 'nobody', 'esc')
+  assert.equal(stranger.status, 1)
+  assert.equal(stranger.error.code, 'agent_not_found')
+  assert.match(stranger.error.message, /nobody/)
 })
 
 test('unmangle undoes the Git Bash path rewrite of a leading slash on Windows', () => {

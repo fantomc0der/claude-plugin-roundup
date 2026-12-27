@@ -76,35 +76,34 @@ async function dispatch(argv) {
     case 'read': {
       const { positionals, options } = parseArgs(rest, { booleans: ['visible'] })
       const [slug, name] = need(positionals, 2, '<team> <name>')
-      manifest.load(slug)
+      const target = team.target(slug, name)
       const lines = options.lines ?? '120'
-      if (options.visible) return { text: herdr.readVisible(name) }
-      const out = herdr.json(['agent', 'read', name, '--source', 'recent-unwrapped', '--lines', String(lines)], { allowError: true })
-      if (out.error?.code === 'agent_not_idle') return { text: herdr.readVisible(name) }
-      return { text: herdr.text(['agent', 'read', name, '--source', 'recent-unwrapped', '--lines', String(lines)]) }
+      if (options.visible) return { text: herdr.readVisible(target) }
+      const out = herdr.json(['agent', 'read', target, '--source', 'recent-unwrapped', '--lines', String(lines)], { allowError: true })
+      if (out.error?.code === 'agent_not_idle') return { text: herdr.readVisible(target) }
+      return { text: herdr.text(['agent', 'read', target, '--source', 'recent-unwrapped', '--lines', String(lines)]) }
     }
     case 'wait': {
       const { positionals, options } = parseArgs(rest, { repeated: ['until'] })
       const [slug, name] = need(positionals, 2, '<team> <name>')
-      manifest.load(slug)
-      const args = ['agent', 'wait', name]
+      const target = team.target(slug, name)
+      const args = ['agent', 'wait', target]
       for (const u of options.until ?? []) args.push('--until', u)
       if (options.timeout) args.push('--timeout', String(options.timeout))
       const r = herdr.json(args, { allowError: true, timeoutMs: Number(options.timeout ?? 600000) + 5000 })
-      if (r.error) return { json: { name, state: herdr.agentState(name), error: r.error }, exitCode: 1 }
+      if (r.error) return { json: { name, state: herdr.agentState(target), error: r.error }, exitCode: 1 }
       return { json: { name, state: r.result?.agent?.agent_status ?? 'unknown' } }
     }
     case 'prompt': {
       const [slug, name, text] = need(rest, 3, '<team> <name> "text"')
-      manifest.load(slug)
-      const state = await typedPrompt(name, unmangle(text))
+      const state = await typedPrompt(team.target(slug, name), unmangle(text))
       return { json: { name, state }, exitCode: state === 'stalled' ? 1 : 0 }
     }
     case 'keys': {
       const [slug, name, ...keys] = need(rest, 3, '<team> <name> <key>...')
-      manifest.load(slug)
-      herdr.json(['agent', 'send-keys', name, ...keys])
-      return { json: { name, sent: keys, state: herdr.agentState(name) } }
+      const target = team.target(slug, name)
+      herdr.json(['agent', 'send-keys', target, ...keys])
+      return { json: { name, sent: keys, state: herdr.agentState(target) } }
     }
     case 'release': {
       const [slug, name] = need(rest, 2, '<team> <name>')
