@@ -288,6 +288,7 @@ test('a start herdr refuses never adopts the agent already sitting in the pane',
   const r = box.run('spawn', 'modal', 'modal-pm', '--role', 'PM', '--brief', box.brief('modal-pm'))
   assert.equal(r.status, 3)
   assert.equal(r.error.code, 'agent_pane_busy')
+  assert.match(r.error.hint, /roundup release modal modal-pm, then spawn it again/)
   const state = box.herdrState()
   assert.equal(calls(state, 'agent', 'rename').length, 0)
   assert.equal(calls(state, 'agent', 'prompt').length, 0)

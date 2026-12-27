@@ -197,7 +197,7 @@ export async function spawn({ team, name, role, kind = 'advisor', brief, agent, 
       const t = manifest.findTeammate(current, name)
       if (t) t.kickoff = 'refused'
     })
-    throw fail(started.error.code ?? 'not_started', `${name} did not start in pane ${paneId}: ${started.error.message ?? 'herdr refused the start'}`, fixHint)
+    throw fail(started.error.code ?? 'not_started', `${name} did not start in pane ${paneId}: ${started.error.message ?? 'herdr refused the start'}`, `Run roundup release ${team} ${name}, then spawn it again.`)
   }
 
   // The folder-trust dialog is answered once, and only when asked to; any other dialog is the person's.
